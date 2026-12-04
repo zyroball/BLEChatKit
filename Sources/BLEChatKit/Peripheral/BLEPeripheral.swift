@@ -51,7 +51,11 @@ public final class BLEPeripheral: NSObject
 private var debugAcknowledgmentEnabled = true
 #endif
     
-    private let messageAssembler = BLEMessageAssembler()
+    private(set) var messageAssembler = BLEMessageAssembler()
+
+    func shareCompletedHistory(_ history: BLECompletedMessageHistory) {
+        messageAssembler = BLEMessageAssembler(completedHistory: history)
+    }
     var sendLedger = BLESendLedger()
     private var peripheralManager: CBPeripheralManager!
     private var messageCharacteristic: CBMutableCharacteristic?
@@ -300,6 +304,14 @@ private var debugAcknowledgmentEnabled = true
             messageID: callerID
         )
         
+        try enqueueMessagePackets(packets, callerID: callerID, to: centralID,
+                                  maximumLength: maximumLength)
+        sendNextNotification(to: centralID, characteristic: characteristic)
+    }
+
+    // Shared production queue admission; no radio call in this boundary.
+    func enqueueMessagePackets(_ packets: [BLEMessagePacket], callerID: UUID,
+                               to centralID: UUID, maximumLength: Int) throws {
         guard let messageID = packets.first?.messageID else {
             throw BLETransportError.invalidMessage
         }
@@ -378,13 +390,8 @@ private var debugAcknowledgmentEnabled = true
             contentsOf: encodedPackets
         )
 
-        // 送信処理を開始
-        sendNextNotification(
-            to: centralID,
-            characteristic: characteristic
-        )
     }
-    
+
     private func sendNextNotification(to centralID: UUID,
                                       characteristic: CBMutableCharacteristic)
     {
@@ -520,6 +527,86 @@ private var debugAcknowledgmentEnabled = true
         }
     }
     
+    // Actual ACK cleanup and terminal callback, also used by offline tests.
+    func handleAcknowledgment(messageID: UUID, from centralID: UUID) {
+        // 送信待ちのmessageIDと照合
+        if var pending = pendingOutgoingAcknowledgments[centralID],
+           sendLedger.canAcceptACK(wire: messageID, peer: centralID),
+           pending.remove(messageID) != nil {
+
+            // ACK待機状態を更新
+            if pending.isEmpty {
+                pendingOutgoingAcknowledgments.removeValue(
+                    forKey: centralID
+                )
+            } else {
+                pendingOutgoingAcknowledgments[centralID] = pending
+            }
+
+            print(
+                "[BLEPeripheral] ACK matched:",
+                messageID,
+                "from:",
+                centralID
+            )
+            
+            // ACK受信済みメッセージの再送データを削除
+            if var retryPackets = outgoingRetryPackets[centralID] {
+
+                retryPackets.removeValue(forKey: messageID)
+
+                if retryPackets.isEmpty {
+                    outgoingRetryPackets.removeValue(
+                        forKey: centralID
+                    )
+                } else {
+                    outgoingRetryPackets[centralID] = retryPackets
+                }
+            }
+            
+            // ACK受信済みメッセージの再送回数を削除
+            if var retryCounts = outgoingRetryCounts[centralID] {
+
+                retryCounts.removeValue(forKey: messageID)
+
+                if retryCounts.isEmpty {
+                    outgoingRetryCounts.removeValue(
+                        forKey: centralID
+                    )
+                } else {
+                    outgoingRetryCounts[centralID] = retryCounts
+                }
+            }
+            
+            cancelOutgoingAcknowledgmentTimeout(
+                messageID: messageID,
+                for: centralID
+            )
+
+            notificationQueues[centralID]?.removeAll {
+                $0.kind == .message && $0.messageID == messageID
+            }
+            if notificationQueues[centralID]?.isEmpty == true {
+                notificationQueues.removeValue(forKey: centralID)
+                cancelNotificationTimeout(for: centralID)
+            }
+            if let callerID = sendLedger.finish(wire: messageID, peer: centralID) {
+                delegate?.peripheralDidReceiveAcknowledgment(
+                    messageID: callerID, from: centralID
+                )
+            }
+        } else {
+
+            print(
+                "[BLEPeripheral] Unknown ACK:",
+                messageID,
+                "from:",
+                centralID
+            )
+        }
+
+    }
+
     private func handleReceivedPacket(_ data: Data,
                                       from central: CBCentral)
     {
@@ -1189,81 +1276,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
 
                     let centralID = request.central.identifier
 
-                    // 送信待ちのmessageIDと照合
-                    if var pending = pendingOutgoingAcknowledgments[centralID],
-                       sendLedger.canAcceptACK(wire: ack.messageID, peer: centralID),
-                       pending.remove(ack.messageID) != nil {
-
-                        // ACK待機状態を更新
-                        if pending.isEmpty {
-                            pendingOutgoingAcknowledgments.removeValue(
-                                forKey: centralID
-                            )
-                        } else {
-                            pendingOutgoingAcknowledgments[centralID] = pending
-                        }
-
-                        print(
-                            "[BLEPeripheral] ACK matched:",
-                            ack.messageID,
-                            "from:",
-                            centralID
-                        )
-                        
-                        // ACK受信済みメッセージの再送データを削除
-                        if var retryPackets = outgoingRetryPackets[centralID] {
-
-                            retryPackets.removeValue(forKey: ack.messageID)
-
-                            if retryPackets.isEmpty {
-                                outgoingRetryPackets.removeValue(
-                                    forKey: centralID
-                                )
-                            } else {
-                                outgoingRetryPackets[centralID] = retryPackets
-                            }
-                        }
-                        
-                        // ACK受信済みメッセージの再送回数を削除
-                        if var retryCounts = outgoingRetryCounts[centralID] {
-
-                            retryCounts.removeValue(forKey: ack.messageID)
-
-                            if retryCounts.isEmpty {
-                                outgoingRetryCounts.removeValue(
-                                    forKey: centralID
-                                )
-                            } else {
-                                outgoingRetryCounts[centralID] = retryCounts
-                            }
-                        }
-                        
-                        cancelOutgoingAcknowledgmentTimeout(
-                            messageID: ack.messageID,
-                            for: centralID
-                        )
-
-                        notificationQueues[centralID]?.removeAll {
-                            $0.kind == .message && $0.messageID == ack.messageID
-                        }
-                        if notificationQueues[centralID]?.isEmpty == true {
-                            notificationQueues.removeValue(forKey: centralID)
-                            cancelNotificationTimeout(for: centralID)
-                        }
-                        if let callerID = sendLedger.finish(wire: ack.messageID, peer: centralID) {
-                            delegate?.peripheralDidReceiveAcknowledgment(
-                                messageID: callerID, from: centralID
-                            )
-                        }
-                    } else {
-
-                        print(
-                            "[BLEPeripheral] Unknown ACK:",
-                            ack.messageID,
-                            "from:",
-                            centralID
-                        )
-                    }
+                    handleAcknowledgment(messageID: ack.messageID, from: centralID)
 
                     peripheral.respond(
                         to: request,
@@ -1480,8 +1493,11 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             return
         }
 
-        let centralID = central.identifier
+        handleUnsubscribe(centralID: central.identifier)
+    }
 
+    // Actual unsubscribe cleanup; native callback validates the characteristic first.
+    func handleUnsubscribe(centralID: UUID) {
         // 購読デバイスを削除
         subscribedCentrals.removeValue(forKey: centralID)
 

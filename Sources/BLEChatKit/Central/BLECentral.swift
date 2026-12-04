@@ -29,7 +29,11 @@ public final class BLECentral: NSObject
 
     private var pendingAcknowledgments:
         [UUID: [UUID: PendingAcknowledgment]] = [:]
-    private let messageAssembler = BLEMessageAssembler()
+    private(set) var messageAssembler = BLEMessageAssembler()
+
+    func shareCompletedHistory(_ history: BLECompletedMessageHistory) {
+        messageAssembler = BLEMessageAssembler(completedHistory: history)
+    }
     var sendLedger = BLESendLedger()
     public weak var delegate: BLECentralDelegate?
     // ACK失敗通知後も書き込み中のパケットが残る場合に使用
@@ -1631,6 +1635,66 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         delegate?.centralDidBecomeReady(deviceID: deviceID)
     }
     
+    // Actual ACK cleanup and terminal callback, including in-flight protection.
+    func handleAcknowledgment(messageID: UUID, from deviceID: UUID) {
+        guard let pending =
+            pendingAcknowledgments[deviceID]?[messageID],
+              sendLedger.canAcceptACK(wire: messageID, peer: deviceID)
+        else {
+            print(
+                "[BLECentral] Unknown ACK:",
+                messageID,
+                "from:",
+                deviceID
+            )
+            return
+        }
+
+        print(
+            "[BLECentral] ACK matched:",
+            pending.messageID,
+            "from:",
+            deviceID
+        )
+        
+        cancelAcknowledgmentTimeout(
+            messageID: messageID,
+            for: deviceID
+        )
+        
+        // 現在書き込み中のパケットがACK対象か確認
+        let isWritingAcknowledgedMessage =
+            writingDevices.contains(deviceID) &&
+            outgoingPacketQueue.peek(for: deviceID)?.isControl == false &&
+            outgoingPacketQueue.peek(for: deviceID)?.messageID == messageID
+
+        // ACK済みメッセージの未送信パケットを削除
+        // 書き込み中の先頭パケットだけは保持する
+        outgoingPacketQueue.removePackets(
+            messageID: messageID,
+            for: deviceID,
+            preservingFirstPacket: isWritingAcknowledgedMessage
+        )
+
+        pendingAcknowledgments[deviceID]?
+            .removeValue(forKey: messageID)
+
+        if pendingAcknowledgments[deviceID]?.isEmpty == true {
+            pendingAcknowledgments.removeValue(forKey: deviceID)
+        }
+        
+        // ACK受信をもって送信完了とする
+        guard let callerID = sendLedger.finish(wire: messageID, peer: deviceID) else { return }
+        delegate?.centralDidFinishSending(
+            messageID: callerID,
+            to: deviceID
+        )
+
+        // ACK済みパケットの削除後、
+        // 書き込み中でなければ次のメッセージを送信
+        sendNextPacket(to: deviceID)
+    }
+
     /// Shared by the real callback and offline integration tests after the
     /// callback's characteristic identity has been validated.
     @discardableResult
@@ -1708,62 +1772,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
                 let deviceID = peripheral.identifier
 
-                guard let pending =
-                    pendingAcknowledgments[deviceID]?[ack.messageID],
-                      sendLedger.canAcceptACK(wire: ack.messageID, peer: deviceID)
-                else {
-                    print(
-                        "[BLECentral] Unknown ACK:",
-                        ack.messageID,
-                        "from:",
-                        deviceID
-                    )
-                    return
-                }
-
-                print(
-                    "[BLECentral] ACK matched:",
-                    pending.messageID,
-                    "from:",
-                    deviceID
-                )
-                
-                cancelAcknowledgmentTimeout(
-                    messageID: ack.messageID,
-                    for: deviceID
-                )
-                
-                // 現在書き込み中のパケットがACK対象か確認
-                let isWritingAcknowledgedMessage =
-                    writingDevices.contains(deviceID) &&
-                    outgoingPacketQueue.peek(for: deviceID)?.isControl == false &&
-                    outgoingPacketQueue.peek(for: deviceID)?.messageID == ack.messageID
-
-                // ACK済みメッセージの未送信パケットを削除
-                // 書き込み中の先頭パケットだけは保持する
-                outgoingPacketQueue.removePackets(
-                    messageID: ack.messageID,
-                    for: deviceID,
-                    preservingFirstPacket: isWritingAcknowledgedMessage
-                )
-
-                pendingAcknowledgments[deviceID]?
-                    .removeValue(forKey: ack.messageID)
-
-                if pendingAcknowledgments[deviceID]?.isEmpty == true {
-                    pendingAcknowledgments.removeValue(forKey: deviceID)
-                }
-                
-                // ACK受信をもって送信完了とする
-                guard let callerID = sendLedger.finish(wire: ack.messageID, peer: deviceID) else { return }
-                delegate?.centralDidFinishSending(
-                    messageID: callerID,
-                    to: deviceID
-                )
-
-                // ACK済みパケットの削除後、
-                // 書き込み中でなければ次のメッセージを送信
-                sendNextPacket(to: deviceID)
+                handleAcknowledgment(messageID: ack.messageID, from: deviceID)
                 return
             }
             // 分割パケットとしてデコード

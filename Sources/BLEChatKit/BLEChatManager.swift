@@ -64,6 +64,9 @@ public final class BLEChatManager
         let ledger = BLESendLedger()
         central.sendLedger = ledger
         peripheral.sendLedger = ledger
+        let history = BLECompletedMessageHistory()
+        central.shareCompletedHistory(history)
+        peripheral.shareCompletedHistory(history)
 
         central.delegate = self
         central.connection.delegate = self
