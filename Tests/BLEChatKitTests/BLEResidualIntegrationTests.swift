@@ -94,11 +94,19 @@ final class BLEResidualIntegrationTests: XCTestCase {
                 XCTAssertTrue(manager.isReady(for: peer))
                 if delivered.isEmpty {
                     let later = mid == a ? b : a
-                    XCTAssertThrowsError(try retry(later))
+                    do {
+                        _ = try retry(later)
+                        XCTFail("ID awaiting its failure callback must be rejected")
+                    } catch BLETransportError.invalidMessage {
+                        // Expected: the old failure has not been delivered yet.
+                    } catch {
+                        XCTFail("Unexpected rejection: \(error)")
+                    }
                 }
                 delivered.append(mid)
                 do {
-                    XCTAssertTrue(try retry(mid))
+                    let wasAccepted = try retry(mid)
+                    XCTAssertTrue(wasAccepted)
                 } catch { XCTFail("same-ID retry rejected: \(error)") }
             }
             XCTAssertFalse(central.handleNotificationState(for: peer, isNotifying: false, error: nil))

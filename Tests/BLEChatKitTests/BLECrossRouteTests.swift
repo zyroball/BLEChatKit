@@ -129,10 +129,23 @@ final class BLECrossRouteTests: XCTestCase {
             manager.onSendFailed = { id, _, _ in
                 guard let id else { XCTFail("missing ID"); return }
                 XCTAssertTrue(manager.isReady(for: peer))
-                if failed.isEmpty { XCTAssertThrowsError(try retry(id == a ? b : a)) }
+                if failed.isEmpty {
+                    do {
+                        _ = try retry(id == a ? b : a)
+                        XCTFail("ID awaiting its failure callback must be rejected")
+                    } catch BLETransportError.invalidMessage {
+                        // Expected: the old failure has not been delivered yet.
+                    } catch {
+                        XCTFail("Unexpected rejection: \(error)")
+                    }
+                }
                 failed.append(id)
-                do { XCTAssertTrue(try retry(id)) }
-                catch { XCTFail("retry: \(error)") }
+                do {
+                    let wasAccepted = try retry(id)
+                    XCTAssertTrue(wasAccepted)
+                } catch {
+                    XCTFail("retry: \(error)")
+                }
                 // No ACK may finish a send before simulated final submission.
                 peripheral.handleAcknowledgment(messageID: id, from: peer)
                 XCTAssertTrue(completed.isEmpty)
