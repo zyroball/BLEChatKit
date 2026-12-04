@@ -81,7 +81,7 @@ final class BLESendLedgerTests: XCTestCase {
     }
 
     func testRejectMismatchedWireID() async throws {
-        await MainActor.run {
+        try await MainActor.run {
             let ledger = BLESendLedger()
             XCTAssertThrowsError(try ledger.reserve(message: UUID(), wire: UUID(), peer: UUID(), bytes: 1))
             XCTAssertEqual(ledger.reservedBytes, 0)
