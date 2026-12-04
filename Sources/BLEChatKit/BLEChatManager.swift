@@ -41,6 +41,8 @@ public final class BLEChatManager
     }
 
     private var shouldRun = false
+    private var isStopping = false
+    private var restartAfterStop = false
     private var isCentralReady = false
     private var isPeripheralReady = false
 
@@ -82,7 +84,7 @@ public final class BLEChatManager
     }
 
     public func start() {
-
+        if isStopping { restartAfterStop = true; return }
         shouldRun = true
 
         if isCentralReady {
@@ -105,43 +107,32 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
     /// 既存のBLE接続は切断しない。
     /// 接続を切断する場合は disconnect(from:) を使用する。
     public func stop() {
-
+        if isStopping { restartAfterStop = false; return }
+        isStopping = true
+        restartAfterStop = false
         shouldRun = false
 
-        // BLEスキャン停止
-        central.stopScan()
-
-        // Central側の接続解除要求
-        central.disconnectAllActivePeripherals()
-
-        // Advertising停止
-        peripheral.stopAndRemoveServices()
-        
-        
+        // Clear both routes before any transport or client callback.
         let previouslyReadyDeviceIDs = readyDeviceIDs
-
-        // Central側のReady情報を削除
         readyCentralDeviceIDs.removeAll()
-
-        // Peripheral側のReady情報を削除
         peripheralCentralIDs.removeAll()
-
-        // Ready解除をアプリ側に通知
         for deviceID in previouslyReadyDeviceIDs {
-            delegate?.chatManagerDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            delegate?.chatManagerDidBecomeNotReady(deviceID: deviceID)
         }
 
-        print(
-            "[BLEChatManager] Ready devices cleared:",
-            readyDeviceIDs.count
-        )
+        central.stopScan()
+        central.disconnectAllActivePeripherals()
+        peripheral.stopAndRemoveServices()
 
         print("[BLEChatManager] Stop requested")
+        let restart = restartAfterStop
+        restartAfterStop = false
+        isStopping = false
+        if restart { start() }
     }
 
     public func connect(to deviceID: UUID) {
+        guard !isStopping else { return }
         central.connect(to: deviceID)
     }
     

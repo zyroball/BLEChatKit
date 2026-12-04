@@ -184,16 +184,13 @@ public final class BLECentral: NSObject
             outgoingPacketQueue.messageIDs(for: deviceID)
         )
 
-        failPendingMessages(
-            for: deviceID,
-            error: disconnectError
-        )
-        // 接続状態を更新
-        connection.updateState(for: peripheral,
-                               to: .disconnecting)
-
-        // BLE接続を切断
+        let failed = detachPendingMessages(for: deviceID)
+        connection.updateState(for: peripheral, to: .disconnecting)
+        // Issue the disconnect before terminal notifications can reenter.
         centralManager.cancelPeripheralConnection(peripheral)
+        for messageID in failed {
+            delegate?.centralDidFailToSend(messageID: messageID, to: deviceID, error: disconnectError)
+        }
     }
 
     public func send(_ message: String,
@@ -1012,52 +1009,15 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
 
         print("[BLECentral] Disconnected:", deviceID)
 
-        // 送信キューに残っているメッセージ
-        let queuedMessageIDs =
-            outgoingPacketQueue.messageIDs(for: deviceID)
-
-        // ACK待機中のメッセージ
-        let pendingACKMessageIDs =
-            Set(pendingAcknowledgments[deviceID]?.keys.map { $0 } ?? [])
-
-        // 未完了メッセージを重複なしで取得
-        let pendingMessageIDs = Array(
-            Set(queuedMessageIDs).union(pendingACKMessageIDs)
+        let failed = detachPendingMessages(for: deviceID)
+        let disconnectError = error ?? NSError(
+            domain: "BLEChatKit", code: 1002,
+            userInfo: [NSLocalizedDescriptionKey: "BLE connection disconnected before sending completed."]
         )
-
-        print(
-            "[BLECentral] Pending messages:",
-            pendingMessageIDs.count
-        )
-
-        // 未完了メッセージがある場合のみ失敗処理
-        if !pendingMessageIDs.isEmpty {
-
-            let disconnectError = error ?? NSError(
-                domain: "BLEChatKit",
-                code: 1002,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "BLE connection disconnected before sending completed."
-                ]
-            )
-
-            failPendingMessages(
-                for: deviceID,
-                error: disconnectError
-            )
-
-        } else {
-
-            // 未完了メッセージがない場合のみ直接クリア
-            cleanupConnection(for: deviceID)
+        connection.updateState(for: peripheral, to: .disconnected)
+        for messageID in failed {
+            delegate?.centralDidFailToSend(messageID: messageID, to: deviceID, error: disconnectError)
         }
-
-        // 接続状態を更新
-        connection.updateState(
-            for: peripheral,
-            to: .disconnected
-        )
 
         // 実際の切断エラーがある場合のみ通知
         if let error {
