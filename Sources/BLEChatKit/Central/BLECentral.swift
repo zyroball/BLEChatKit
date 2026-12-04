@@ -29,11 +29,17 @@ public final class BLECentral: NSObject
 
     private var pendingAcknowledgments:
         [UUID: [UUID: PendingAcknowledgment]] = [:]
-    private let messageAssembler = BLEMessageAssembler()
+    private(set) var messageAssembler = BLEMessageAssembler()
+
+    func shareCompletedHistory(_ history: BLECompletedMessageHistory) {
+        messageAssembler = BLEMessageAssembler(completedHistory: history)
+    }
+    var sendLedger = BLESendLedger()
     public weak var delegate: BLECentralDelegate?
     // ACK失敗通知後も書き込み中のパケットが残る場合に使用
     // 同一メッセージの失敗通知重複を防止
     private var failedMessageIDs: [UUID: Set<UUID>] = [:]
+    private var invalidationTokens: [UUID: UUID] = [:]
     private var centralManager: CBCentralManager!
     private var discoveredPeripherals:[UUID: CBPeripheral] = [:]
     private var writeTimeoutIDs: [UUID: UUID] = [:]
@@ -78,6 +84,13 @@ public final class BLECentral: NSObject
     }
     
     
+    // Internal offline constructor for deterministic integration tests.
+    // Do not call radio operations on this instance.
+    init(offlineForTesting: Bool) {
+        precondition(offlineForTesting)
+        super.init()
+    }
+
     public func disconnectAllActivePeripherals() {
 
         let activeDeviceIDs = discoveredPeripherals.compactMap {
@@ -182,16 +195,13 @@ public final class BLECentral: NSObject
             outgoingPacketQueue.messageIDs(for: deviceID)
         )
 
-        failPendingMessages(
-            for: deviceID,
-            error: disconnectError
-        )
-        // 接続状態を更新
-        connection.updateState(for: peripheral,
-                               to: .disconnecting)
-
-        // BLE接続を切断
+        let failed = detachPendingMessages(for: deviceID)
+        connection.updateState(for: peripheral, to: .disconnecting)
+        // Issue the disconnect before terminal notifications can reenter.
         centralManager.cancelPeripheralConnection(peripheral)
+        sendLedger.deliverFailures(failed) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: disconnectError)
+        }
     }
 
     public func send(_ message: String,
@@ -238,6 +248,7 @@ public final class BLECentral: NSObject
         )
 
         let timeout = acknowledgmentTimeout
+        guard let generation = sendLedger.generation(wire: messageID, peer: deviceID) else { return }
 
         let task = Task { @MainActor [weak self] in
             try? await Task.sleep(
@@ -249,7 +260,8 @@ public final class BLECentral: NSObject
             }
 
             guard let self,
-                  self.pendingAcknowledgments[deviceID]?[messageID] != nil
+                  self.pendingAcknowledgments[deviceID]?[messageID] != nil,
+                  self.sendLedger.generation(wire: messageID, peer: deviceID) == generation
             else {
                 return
             }
@@ -424,9 +436,11 @@ public func debugEnableNotification(for deviceID: UUID) {
         let packet = BLEOutgoingPacketQueue.OutgoingPacket(
             messageID: messageID,
             data: ack.encode(),
-            isLastChunk: false
+            isLastChunk: false,
+            isControl: true
         )
 
+        guard outgoingPacketQueue.canEnqueueControl(messageID: messageID, for: deviceID) else { return }
         // ACK自身はACK待機対象に登録しない
         outgoingPacketQueue.enqueue(
             [packet],
@@ -453,12 +467,19 @@ public func debugEnableNotification(for deviceID: UUID) {
             throw BLETransportError.invalidMessage
         }
 
+        let callerID = messageID
         let packets = try preparePackets(
             message,
             to: deviceID,
-            messageID: messageID
+            messageID: callerID
         )
 
+        try enqueueMessagePackets(packets, callerID: callerID, to: deviceID)
+        sendNextPacket(to: deviceID)
+    }
+
+    // Shared admission path: tests can stage real packets without CoreBluetooth.
+    func enqueueMessagePackets(_ packets: [BLEMessagePacket], callerID: UUID, to deviceID: UUID) throws {
         print(
             "[BLECentral] Chunk count:",
             packets.count
@@ -480,6 +501,12 @@ public func debugEnableNotification(for deviceID: UUID) {
             throw BLETransportError.invalidMessage
         }
 
+        // A terminal send may still own the in-flight ATT packet. Do not reuse its ID until drained.
+        guard !outgoingPacketQueue.contains(messageID: messageID, for: deviceID) else {
+            throw BLETransportError.invalidMessage
+        }
+        let bytes = outgoingPackets.reduce(0) { $0 + $1.data.count }
+        try sendLedger.reserve(message: callerID, wire: messageID, peer: deviceID, bytes: bytes)
         let pending = PendingAcknowledgment(
             messageID: messageID,
             deviceID: deviceID,
@@ -492,12 +519,11 @@ public func debugEnableNotification(for deviceID: UUID) {
         outgoingPacketQueue.enqueue(outgoingPackets,
                                     for: deviceID)
 
-        // 送信中でなければ送信開始
-        sendNextPacket(to: deviceID)
     }
     
     private func cleanupConnection(for deviceID: UUID) {
 
+        invalidationTokens.removeValue(forKey: deviceID)
         // 書き込みタイムアウトを解除
         cancelWriteTimeout(for: deviceID)
 
@@ -542,47 +568,22 @@ public func debugEnableNotification(for deviceID: UUID) {
         failedMessageIDs.removeValue(forKey: deviceID)
     }
     
-    private func failPendingMessages(for deviceID: UUID,
-                                     error: Error)
-    {
-        // 送信キューに残っているメッセージ
-        let queuedMessageIDs =
-            outgoingPacketQueue.messageIDs(for: deviceID)
-
-        // ACK待機中のメッセージ
-        let pendingACKMessageIDs =
-            Array(pendingAcknowledgments[deviceID]?.keys ?? [:].keys)
-
-        // 重複を除去
-        let messageIDs = Array(
-            Set(queuedMessageIDs).union(pendingACKMessageIDs)
-        )
-
-        // すでに失敗通知したメッセージを退避
-        let alreadyFailedIDs = failedMessageIDs[deviceID] ?? []
-
-        // 古い送信状態をクリア
+    private func detachPendingMessages(for deviceID: UUID) -> [BLESendLedger.Failure] {
+        let ids = Array(pendingAcknowledgments[deviceID]?.keys ?? [:].keys)
         cleanupConnection(for: deviceID)
+        return ids.compactMap { sendLedger.prepareFailure(wire: $0, peer: deviceID) }
+    }
 
-        // 未通知のメッセージだけ失敗通知
-        for messageID in messageIDs {
-
-            guard !alreadyFailedIDs.contains(messageID) else {
-                print(
-                    "[BLECentral] Duplicate failure notification skipped:",
-                    messageID
-                )
-                continue
-            }
-
-            delegate?.centralDidFailToSend(
-                messageID: messageID,
-                to: deviceID,
-                error: error
-            )
+    private func failPendingMessages(for deviceID: UUID,
+                                     error: Error,
+                                     beforeFailures: () -> Void = {})
+    {
+        let failed = detachPendingMessages(for: deviceID)
+        sendLedger.deliverFailures(failed, afterStateUpdate: beforeFailures) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: error)
         }
     }
-    
+
     private func sendNextPacket(to deviceID: UUID)
     {
         guard !writingDevices.contains(deviceID),
@@ -601,6 +602,9 @@ public func debugEnableNotification(for deviceID: UUID) {
         // タイムアウト監視開始
         startWriteTimeout(for: deviceID)
 
+        if packet.isLastChunk && !packet.isControl {
+            sendLedger.markFinalSubmitted(wire: packet.messageID, peer: deviceID)
+        }
         // パケットデータを送信
         peripheral.writeValue(packet.data,
                               for: characteristic,
@@ -718,8 +722,8 @@ public func debugEnableNotification(for deviceID: UUID) {
         // 書き込み中の先頭パケットを保護
         let isWritingMessage =
             writingDevices.contains(deviceID) &&
-            outgoingPacketQueue.peek(for: deviceID)?.messageID
-                == messageID
+            outgoingPacketQueue.peek(for: deviceID)?.isControl == false &&
+            outgoingPacketQueue.peek(for: deviceID)?.messageID == messageID
 
         outgoingPacketQueue.removePackets(
             messageID: messageID,
@@ -741,8 +745,9 @@ public func debugEnableNotification(for deviceID: UUID) {
             failedMessageIDs[deviceID, default: []].insert(messageID)
         }
         // アプリ側へ失敗通知
+        guard let callerID = sendLedger.finish(wire: messageID, peer: deviceID) else { return }
         delegate?.centralDidFailToSend(
-            messageID: messageID,
+            messageID: callerID,
             to: deviceID,
             error: error
         )
@@ -779,10 +784,7 @@ public func debugEnableNotification(for deviceID: UUID) {
               messageCharacteristics[deviceID] != nil,
               !disconnectingDevices.contains(deviceID)
         else {
-            print(
-                "[BLECentral] ACK retry deferred (disconnected):",
-                messageID
-            )
+            failPendingAcknowledgment(messageID: messageID, for: deviceID)
             return
         }
 
@@ -1023,52 +1025,15 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
 
         print("[BLECentral] Disconnected:", deviceID)
 
-        // 送信キューに残っているメッセージ
-        let queuedMessageIDs =
-            outgoingPacketQueue.messageIDs(for: deviceID)
-
-        // ACK待機中のメッセージ
-        let pendingACKMessageIDs =
-            Set(pendingAcknowledgments[deviceID]?.keys.map { $0 } ?? [])
-
-        // 未完了メッセージを重複なしで取得
-        let pendingMessageIDs = Array(
-            Set(queuedMessageIDs).union(pendingACKMessageIDs)
+        let failed = detachPendingMessages(for: deviceID)
+        let disconnectError = error ?? NSError(
+            domain: "BLEChatKit", code: 1002,
+            userInfo: [NSLocalizedDescriptionKey: "BLE connection disconnected before sending completed."]
         )
-
-        print(
-            "[BLECentral] Pending messages:",
-            pendingMessageIDs.count
-        )
-
-        // 未完了メッセージがある場合のみ失敗処理
-        if !pendingMessageIDs.isEmpty {
-
-            let disconnectError = error ?? NSError(
-                domain: "BLEChatKit",
-                code: 1002,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "BLE connection disconnected before sending completed."
-                ]
-            )
-
-            failPendingMessages(
-                for: deviceID,
-                error: disconnectError
-            )
-
-        } else {
-
-            // 未完了メッセージがない場合のみ直接クリア
-            cleanupConnection(for: deviceID)
+        connection.updateState(for: peripheral, to: .disconnected)
+        sendLedger.deliverFailures(failed) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: disconnectError)
         }
-
-        // 接続状態を更新
-        connection.updateState(
-            for: peripheral,
-            to: .disconnected
-        )
 
         // 実際の切断エラーがある場合のみ通知
         if let error {
@@ -1121,21 +1086,8 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             pendingAcknowledgments.keys
         )
 
-        // 送信キューとACK待機中のメッセージを取得
         let pendingMessages = allDeviceIDs.map { deviceID in
-
-            let queuedMessageIDs =
-                outgoingPacketQueue.messageIDs(for: deviceID)
-
-            let pendingACKMessageIDs =
-                pendingAcknowledgments[deviceID]?.keys.map { $0 } ?? []
-
-            // 重複を除去
-            let messageIDs = Array(
-                Set(queuedMessageIDs).union(pendingACKMessageIDs)
-            )
-
-            return (deviceID, messageIDs)
+            (deviceID, Array(pendingAcknowledgments[deviceID]?.keys ?? [:].keys))
         }
 
         // Delegate通知より先に内部状態を解放
@@ -1151,19 +1103,15 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         disconnectingDevices.removeAll()
 
         // 全デバイスの接続状態を切断済みに更新
-        connection.disconnectAll()
-
-        // 失敗通知
-        for (deviceID, messageIDs) in pendingMessages
-        {
-            for messageID in messageIDs
-            {
-                delegate?.centralDidFailToSend(
-                    messageID: messageID,
-                    to: deviceID,
-                    error: error
-                )
-            }
+        let failedMessages = pendingMessages.flatMap { deviceID, ids in
+            ids.compactMap { sendLedger.prepareFailure(wire: $0, peer: deviceID) }
+        }
+        sendLedger.deliverFailures(failedMessages, afterStateUpdate: {
+            connection.disconnectAll()
+        }) { failure in
+            delegate?.centralDidFailToSend(
+                messageID: failure.messageID, to: failure.peer, error: error
+            )
         }
     }
 }
@@ -1197,47 +1145,33 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             return
         }
 
-        // 古いCharacteristicを削除
-        messageCharacteristics.removeValue(forKey: deviceID)
-
-        // 通知購読中の状態を解除
-        subscribingNotificationDevices.remove(deviceID)
-        
-        subscribingCharacteristics.removeValue(forKey: deviceID)
-
-        print(
-            "[BLECentral] Notification state cleared:",
-            deviceID
-        )
-
-        // Ready状態を解除
-        delegate?.centralDidInvalidateService(
-            deviceID: deviceID
-        )
-
-        // すでにサービス探索中なら再探索を予約
-        guard !discoveringServiceDevices.contains(deviceID)
-        else {
+        // Detach internal state first, publish NotReady, then emit terminal callbacks.
+        let wasDiscovering = discoveringServiceDevices.contains(deviceID)
+        let failed = detachPendingMessages(for: deviceID)
+        let token = UUID()
+        invalidationTokens[deviceID] = token
+        if wasDiscovering {
+            discoveringServiceDevices.insert(deviceID)
             pendingServiceRediscoveryDevices.insert(deviceID)
-
-            print(
-                "[BLECentral] Rediscovery pending:",
-                deviceID
-            )
-            return
         }
 
-        // サービス探索中として登録
+        sendLedger.deliverFailures(failed, afterStateUpdate: {
+            delegate?.centralDidInvalidateService(deviceID: deviceID)
+        }) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer,
+                                           error: BLESendError.disconnected)
+        }
+
+        // Client callbacks may synchronously stop, disconnect or invalidate again.
+        guard invalidationTokens[deviceID] == token,
+              connection.state(for: deviceID) == .connected,
+              centralManager.state == .poweredOn,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(deviceID) else { return }
+        invalidationTokens.removeValue(forKey: deviceID)
+        guard !wasDiscovering else { return }
         discoveringServiceDevices.insert(deviceID)
-
-        print(
-            "[BLECentral] Rediscovering services:",
-            deviceID
-        )
-
-        peripheral.discoverServices([
-            BLEUUID.service
-        ])
+        peripheral.discoverServices([BLEUUID.service])
     }
     
     public func peripheral(_ peripheral: CBPeripheral,
@@ -1253,7 +1187,8 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
         let deviceID = peripheral.identifier
 
-        guard !disconnectingDevices.contains(deviceID),
+        guard messageCharacteristics[deviceID] === characteristic,
+              !disconnectingDevices.contains(deviceID),
               writingDevices.contains(deviceID),
               let packet = outgoingPacketQueue.peek(for: deviceID)
         else {
@@ -1262,6 +1197,17 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
         // 書き込み応答を受信したのでタイマー解除
         cancelWriteTimeout(for: deviceID)
+
+        // A terminal logical send can still own this physical write. Do not retry it.
+        if !packet.isControl, sendLedger.callerID(wire: packet.messageID, peer: deviceID) == nil {
+            outgoingPacketQueue.dequeue(for: deviceID)
+            writingDevices.remove(deviceID)
+            retryCounts.removeValue(forKey: deviceID)
+            failedMessageIDs[deviceID]?.remove(packet.messageID)
+            if failedMessageIDs[deviceID]?.isEmpty == true { failedMessageIDs.removeValue(forKey: deviceID) }
+            sendNextPacket(to: deviceID)
+            return
+        }
 
         // MARK: - 書き込み失敗
         if let error {
@@ -1317,13 +1263,14 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         // 書き込み状態を解除
         writingDevices.remove(deviceID)
         
+        let generation = sendLedger.generation(wire: packet.messageID, peer: deviceID)
         // メッセージの送信進捗を通知
         if let chunkIndex = packet.chunkIndex,
            let totalChunks = packet.totalChunks,
-           pendingAcknowledgments[deviceID]?[packet.messageID] != nil {
-
+           pendingAcknowledgments[deviceID]?[packet.messageID] != nil,
+           let callerID = sendLedger.callerID(wire: packet.messageID, peer: deviceID) {
             onSendProgress?(
-                packet.messageID,
+                callerID,
                 deviceID,
                 chunkIndex + 1,
                 totalChunks
@@ -1331,7 +1278,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         }
 
         // ACK失敗済みメッセージの書き込みが完了した場合
-        if failedMessageIDs[deviceID]?.contains(packet.messageID) == true
+        if !packet.isControl, failedMessageIDs[deviceID]?.contains(packet.messageID) == true
         {
 
             // 失敗通知済みIDを削除
@@ -1344,7 +1291,8 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             }
         }
 
-        if packet.isLastChunk
+        if packet.isLastChunk, let generation,
+           sendLedger.generation(wire: packet.messageID, peer: deviceID) == generation
         {
 
             // 最終チャンクの書き込み完了後、ACK待機を開始
@@ -1405,14 +1353,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: discoveryError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: discoveryError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
 
             return
         }
@@ -1443,14 +1386,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: serviceError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: serviceError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
             
             disconnect(from: deviceID)
 
@@ -1488,14 +1426,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: discoveryError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: discoveryError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
 
             return
         }
@@ -1515,14 +1448,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: characteristicError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: characteristicError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
 
             return
         }
@@ -1547,14 +1475,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                     ]
                 )
 
-                failPendingMessages(
-                    for: deviceID,
-                    error: propertyError
-                )
-
-                delegate?.centralDidBecomeNotReady(
-                    deviceID: deviceID
-                )
+                failPendingMessages(for: deviceID, error: propertyError) {
+                    delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+                }
 
                 return
             }
@@ -1695,53 +1618,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             subscribingNotificationDevices.remove(deviceID)
         }
 
-        if let error {
-            print(
-                "[BLECentral] Notification error:",
-                error
-            )
-
-            failPendingMessages(
-                for: deviceID,
-                error: error
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
-
-            disconnectDueToError(from: deviceID)
-
-            return
-        }
-        
-        guard characteristic.isNotifying else {
-            print(
-                "[BLECentral] Notification disabled:",
-                deviceID
-            )
-
-            let notificationError = NSError(
-                domain: "BLEChatKit",
-                code: 1012,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "BLEChatKit notification was disabled."
-                ]
-            )
-
-            failPendingMessages(
-                for: deviceID,
-                error: notificationError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
-
-            disconnectDueToError(from: deviceID)
-            return
-        }
+        guard handleNotificationState(for: deviceID,
+                                      isNotifying: characteristic.isNotifying,
+                                      error: error) else { return }
         
         guard peripheral.state == .connected,
               !disconnectingDevices.contains(deviceID)
@@ -1756,6 +1635,111 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         delegate?.centralDidBecomeReady(deviceID: deviceID)
     }
     
+    // Actual ACK cleanup and terminal callback, including in-flight protection.
+    func handleAcknowledgment(messageID: UUID, from deviceID: UUID) {
+        guard let pending =
+            pendingAcknowledgments[deviceID]?[messageID],
+              sendLedger.canAcceptACK(wire: messageID, peer: deviceID)
+        else {
+            print(
+                "[BLECentral] Unknown ACK:",
+                messageID,
+                "from:",
+                deviceID
+            )
+            return
+        }
+
+        print(
+            "[BLECentral] ACK matched:",
+            pending.messageID,
+            "from:",
+            deviceID
+        )
+        
+        cancelAcknowledgmentTimeout(
+            messageID: messageID,
+            for: deviceID
+        )
+        
+        // 現在書き込み中のパケットがACK対象か確認
+        let isWritingAcknowledgedMessage =
+            writingDevices.contains(deviceID) &&
+            outgoingPacketQueue.peek(for: deviceID)?.isControl == false &&
+            outgoingPacketQueue.peek(for: deviceID)?.messageID == messageID
+
+        // ACK済みメッセージの未送信パケットを削除
+        // 書き込み中の先頭パケットだけは保持する
+        outgoingPacketQueue.removePackets(
+            messageID: messageID,
+            for: deviceID,
+            preservingFirstPacket: isWritingAcknowledgedMessage
+        )
+
+        pendingAcknowledgments[deviceID]?
+            .removeValue(forKey: messageID)
+
+        if pendingAcknowledgments[deviceID]?.isEmpty == true {
+            pendingAcknowledgments.removeValue(forKey: deviceID)
+        }
+        
+        // ACK受信をもって送信完了とする
+        guard let callerID = sendLedger.finish(wire: messageID, peer: deviceID) else { return }
+        delegate?.centralDidFinishSending(
+            messageID: callerID,
+            to: deviceID
+        )
+
+        // ACK済みパケットの削除後、
+        // 書き込み中でなければ次のメッセージを送信
+        sendNextPacket(to: deviceID)
+    }
+
+    /// Shared by the real callback and offline integration tests after the
+    /// callback's characteristic identity has been validated.
+    @discardableResult
+    func handleNotificationState(for deviceID: UUID, isNotifying: Bool, error: Error?) -> Bool {
+        if let error {
+            print(
+                "[BLECentral] Notification error:",
+                error
+            )
+
+            failPendingMessages(for: deviceID, error: error) {
+                // Internal state is detached; publish route removal before failure.
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+                disconnectDueToError(from: deviceID)
+            }
+
+            return false
+        }
+        
+        guard isNotifying else {
+            print(
+                "[BLECentral] Notification disabled:",
+                deviceID
+            )
+
+            let notificationError = NSError(
+                domain: "BLEChatKit",
+                code: 1012,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "BLEChatKit notification was disabled."
+                ]
+            )
+
+            failPendingMessages(for: deviceID, error: notificationError) {
+                // Internal state is detached; publish route removal before failure.
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+                disconnectDueToError(from: deviceID)
+            }
+            return false
+        }
+        
+        return true
+    }
+
     public func peripheral(_ peripheral: CBPeripheral,
                            didUpdateValueFor characteristic: CBCharacteristic,
                            error: Error?)
@@ -1771,6 +1755,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         
         guard error == nil,
               characteristic.uuid == BLEUUID.message,
+              messageCharacteristics[peripheral.identifier] === characteristic,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(peripheral.identifier),
               let data = characteristic.value
         else
         {
@@ -1785,60 +1772,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
                 let deviceID = peripheral.identifier
 
-                guard let pending =
-                    pendingAcknowledgments[deviceID]?[ack.messageID]
-                else {
-                    print(
-                        "[BLECentral] Unknown ACK:",
-                        ack.messageID,
-                        "from:",
-                        deviceID
-                    )
-                    return
-                }
-
-                print(
-                    "[BLECentral] ACK matched:",
-                    pending.messageID,
-                    "from:",
-                    deviceID
-                )
-                
-                cancelAcknowledgmentTimeout(
-                    messageID: ack.messageID,
-                    for: deviceID
-                )
-                
-                // 現在書き込み中のパケットがACK対象か確認
-                let isWritingAcknowledgedMessage =
-                    writingDevices.contains(deviceID) &&
-                    outgoingPacketQueue.peek(for: deviceID)?.messageID
-                        == ack.messageID
-
-                // ACK済みメッセージの未送信パケットを削除
-                // 書き込み中の先頭パケットだけは保持する
-                outgoingPacketQueue.removePackets(
-                    messageID: ack.messageID,
-                    for: deviceID,
-                    preservingFirstPacket: isWritingAcknowledgedMessage
-                )
-
-                pendingAcknowledgments[deviceID]?
-                    .removeValue(forKey: ack.messageID)
-
-                if pendingAcknowledgments[deviceID]?.isEmpty == true {
-                    pendingAcknowledgments.removeValue(forKey: deviceID)
-                }
-                
-                // ACK受信をもって送信完了とする
-                delegate?.centralDidFinishSending(
-                    messageID: ack.messageID,
-                    to: deviceID
-                )
-
-                // ACK済みパケットの削除後、
-                // 書き込み中でなければ次のメッセージを送信
-                sendNextPacket(to: deviceID)
+                handleAcknowledgment(messageID: ack.messageID, from: deviceID)
                 return
             }
             // 分割パケットとしてデコード
@@ -1847,10 +1781,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 let packet = try BLEMessagePacket.decode(from: data)
                 
                 // 受信完了済みのメッセージは重複処理しない
-                if messageAssembler.isMessageCompleted(
-                    messageID: packet.messageID,
-                    from: peripheral.identifier
-                ) {
+                if messageAssembler.isDuplicatePacket(packet, from: peripheral.identifier) {
                     print(
                         "[BLECentral] Duplicate message, re-ACK:",
                         packet.messageID

@@ -41,6 +41,8 @@ public final class BLEChatManager
     }
 
     private var shouldRun = false
+    private var isStopping = false
+    private var restartAfterStop = false
     private var isCentralReady = false
     private var isPeripheralReady = false
 
@@ -48,6 +50,23 @@ public final class BLEChatManager
 
         central = BLECentral()
         peripheral = BLEPeripheral()
+        configureTransports()
+    }
+
+    // Internal integration seam; native instances are still the public default.
+    init(central: BLECentral, peripheral: BLEPeripheral) {
+        self.central = central
+        self.peripheral = peripheral
+        configureTransports()
+    }
+
+    private func configureTransports() {
+        let ledger = BLESendLedger()
+        central.sendLedger = ledger
+        peripheral.sendLedger = ledger
+        let history = BLECompletedMessageHistory()
+        central.shareCompletedHistory(history)
+        peripheral.shareCompletedHistory(history)
 
         central.delegate = self
         central.connection.delegate = self
@@ -79,7 +98,7 @@ public final class BLEChatManager
     }
 
     public func start() {
-
+        if isStopping { restartAfterStop = true; return }
         shouldRun = true
 
         if isCentralReady {
@@ -102,43 +121,32 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
     /// 既存のBLE接続は切断しない。
     /// 接続を切断する場合は disconnect(from:) を使用する。
     public func stop() {
-
+        if isStopping { restartAfterStop = false; return }
+        isStopping = true
+        restartAfterStop = false
         shouldRun = false
 
-        // BLEスキャン停止
-        central.stopScan()
-
-        // Central側の接続解除要求
-        central.disconnectAllActivePeripherals()
-
-        // Advertising停止
-        peripheral.stopAndRemoveServices()
-        
-        
+        // Clear both routes before any transport or client callback.
         let previouslyReadyDeviceIDs = readyDeviceIDs
-
-        // Central側のReady情報を削除
         readyCentralDeviceIDs.removeAll()
-
-        // Peripheral側のReady情報を削除
         peripheralCentralIDs.removeAll()
-
-        // Ready解除をアプリ側に通知
         for deviceID in previouslyReadyDeviceIDs {
-            delegate?.chatManagerDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            delegate?.chatManagerDidBecomeNotReady(deviceID: deviceID)
         }
 
-        print(
-            "[BLEChatManager] Ready devices cleared:",
-            readyDeviceIDs.count
-        )
+        central.stopScan()
+        central.disconnectAllActivePeripherals()
+        peripheral.stopAndRemoveServices()
 
         print("[BLEChatManager] Stop requested")
+        let restart = restartAfterStop
+        restartAfterStop = false
+        isStopping = false
+        if restart { start() }
     }
 
     public func connect(to deviceID: UUID) {
+        guard !isStopping else { return }
         central.connect(to: deviceID)
     }
     
@@ -174,40 +182,28 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
                      to deviceID: UUID,
                      messageID: UUID = UUID()) throws -> Bool
     {
-        let canSendAsCentral =
-            readyCentralDeviceIDs.contains(deviceID)
-
-        let canSendAsPeripheral =
-            peripheralCentralIDs.contains(deviceID)
-
-        // 両方の送信経路が存在する場合
-        // Central側を優先する
-        if canSendAsCentral
-        {
+        try sendUsingReadyRoute(to: deviceID, centralSend: {
             print("[BLEChatKit] Central chunked send:", deviceID)
-            try central.sendChunked(
-                message,
-                to: deviceID,
-                messageID: messageID
-            )
-
+            try central.sendChunked(message, to: deviceID, messageID: messageID)
             return true
-        }
+        }, peripheralSend: {
+            try peripheral.send(message, to: deviceID, messageID: messageID)
+        })
+    }
 
-        // Peripheral側の通知送信
-        if canSendAsPeripheral
-        {
-            return try peripheral.send(
-                message,
-                to: deviceID,
-                messageID: messageID
-            )
+    // Production route selection with testable transport boundaries.
+    func sendUsingReadyRoute(to deviceID: UUID,
+                             centralSend: () throws -> Bool,
+                             peripheralSend: () throws -> Bool) rethrows -> Bool {
+        if readyCentralDeviceIDs.contains(deviceID) {
+            return try centralSend()
         }
-
-        // 送信できる経路がない
+        if peripheralCentralIDs.contains(deviceID) {
+            return try peripheralSend()
+        }
         return false
     }
-    
+
     public func setAdvertisementLocalName(_ name: String?) {
         peripheral.setAdvertisementLocalName(name)
     }

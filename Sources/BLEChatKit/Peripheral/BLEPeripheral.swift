@@ -51,7 +51,12 @@ public final class BLEPeripheral: NSObject
 private var debugAcknowledgmentEnabled = true
 #endif
     
-    private let messageAssembler = BLEMessageAssembler()
+    private(set) var messageAssembler = BLEMessageAssembler()
+
+    func shareCompletedHistory(_ history: BLECompletedMessageHistory) {
+        messageAssembler = BLEMessageAssembler(completedHistory: history)
+    }
+    var sendLedger = BLESendLedger()
     private var peripheralManager: CBPeripheralManager!
     private var messageCharacteristic: CBMutableCharacteristic?
     private var notificationQueues: [UUID: [NotificationItem]] = [:]
@@ -66,7 +71,8 @@ private var debugAcknowledgmentEnabled = true
     private let maxOutgoingRetryCount = 3
     // Central・messageIDごとのACKタイムアウトタスク
     private var outgoingAcknowledgmentTimeoutTasks: [UUID: [UUID: DispatchWorkItem]] = [:]
-    private var sendingCentrals: Set<UUID> = []
+    private let sendLoopGate = BLESendLoopGate()
+    private var outgoingACKTimerIDs: [UUID: [UUID: UUID]] = [:]
     public weak var delegate: BLEPeripheralDelegate?
     private var subscribedCentrals: [UUID: CBCentral] = [:]
     private var notificationTimeoutTasks: [UUID: DispatchWorkItem] = [:]
@@ -116,6 +122,13 @@ private var debugAcknowledgmentEnabled = true
             delegate: self,
             queue: nil
         )
+    }
+
+    // Internal offline constructor for deterministic integration tests.
+    // Do not call radio operations on this instance.
+    init(offlineForTesting: Bool) {
+        precondition(offlineForTesting)
+        super.init()
     }
 
     public func startAdvertising()
@@ -284,12 +297,21 @@ private var debugAcknowledgmentEnabled = true
             throw BLETransportError.messageTooLarge
         }
 
+        let callerID = messageID
         let packets = try BLEMessagePacketBuilder.build(
             message: message,
             chunkSize: chunkSize,
-            messageID: messageID
+            messageID: callerID
         )
         
+        try enqueueMessagePackets(packets, callerID: callerID, to: centralID,
+                                  maximumLength: maximumLength)
+        sendNextNotification(to: centralID, characteristic: characteristic)
+    }
+
+    // Shared production queue admission; no radio call in this boundary.
+    func enqueueMessagePackets(_ packets: [BLEMessagePacket], callerID: UUID,
+                               to centralID: UUID, maximumLength: Int) throws {
         guard let messageID = packets.first?.messageID else {
             throw BLETransportError.invalidMessage
         }
@@ -332,6 +354,8 @@ private var debugAcknowledgmentEnabled = true
             throw BLETransportError.messageTooLarge
         }
 
+        try sendLedger.reserve(message: callerID, wire: messageID, peer: centralID, bytes: additionalSize)
+
         // ACK未着時の再送用パケットを保存
         outgoingRetryPackets[centralID,
                              default: [:]][messageID] = encodedPackets
@@ -366,13 +390,8 @@ private var debugAcknowledgmentEnabled = true
             contentsOf: encodedPackets
         )
 
-        // 送信処理を開始
-        sendNextNotification(
-            to: centralID,
-            characteristic: characteristic
-        )
     }
-    
+
     private func sendNextNotification(to centralID: UUID,
                                       characteristic: CBMutableCharacteristic)
     {
@@ -382,13 +401,6 @@ private var debugAcknowledgmentEnabled = true
                "queue:",
                notificationQueues[centralID]?.count ?? 0
            )
-        // 同じCentralへの送信処理が実行中なら終了
-        guard !sendingCentrals.contains(centralID)
-        else
-        {
-            return
-        }
-
         guard let central = subscribedCentrals[centralID]
         else
         {
@@ -401,15 +413,15 @@ private var debugAcknowledgmentEnabled = true
             return
         }
         
-        sendingCentrals.insert(centralID)
-
-        defer
-        {
-            sendingCentrals.remove(centralID)
-        }
+        guard let loopToken = sendLoopGate.begin(peer: centralID) else { return }
+        defer { sendLoopGate.end(peer: centralID, token: loopToken) }
 
         var didSendPacket = false
         while let item = notificationQueues[centralID]?.first {
+            guard sendLoopGate.owns(peer: centralID, token: loopToken),
+                  messageCharacteristic === characteristic,
+                  subscribedCentrals[centralID] != nil else { return }
+            let generation = sendLedger.generation(wire: item.messageID, peer: centralID)
 
             let success = peripheralManager.updateValue(
                 item.data,
@@ -433,26 +445,29 @@ private var debugAcknowledgmentEnabled = true
 
             notificationQueues[centralID]?.removeFirst()
             didSendPacket = true
+            let isFinal = item.kind == .message && item.chunkIndex != nil && item.totalChunks != nil && item.chunkIndex == (item.totalChunks ?? 0) - 1
+            if isFinal { sendLedger.markFinalSubmitted(wire: item.messageID, peer: centralID) }
             
             // メッセージの送信進捗を通知
             if item.kind == .message,
                let chunkIndex = item.chunkIndex,
                let totalChunks = item.totalChunks,
                pendingOutgoingAcknowledgments[centralID]?
-                   .contains(item.messageID) == true {
-
+                   .contains(item.messageID) == true,
+                let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
                 onSendProgress?(
-                    item.messageID,
+                    callerID,
                     centralID,
                     chunkIndex + 1,
                     totalChunks
                 )
             }
 
-            let nextMessageID = notificationQueues[centralID]?.first?.messageID
-
-            if nextMessageID != item.messageID,
-               item.kind == .message {
+            guard sendLoopGate.owns(peer: centralID, token: loopToken),
+                  messageCharacteristic === characteristic, subscribedCentrals[centralID] != nil else { return }
+            if isFinal, let generation,
+               sendLedger.generation(wire: item.messageID, peer: centralID) == generation,
+               let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
 
                 print(
                     "[BLEPeripheral] Message enqueue completed:",
@@ -465,10 +480,12 @@ private var debugAcknowledgmentEnabled = true
                 )
 
                 delegate?.peripheralDidFinishEnqueuing(
-                    messageID: item.messageID,
+                    messageID: callerID,
                     to: centralID
                 )
             }
+            guard sendLoopGate.owns(peer: centralID, token: loopToken),
+                  messageCharacteristic === characteristic, subscribedCentrals[centralID] != nil else { return }
 
             if notificationQueues[centralID]?.isEmpty == true {
                 notificationQueues.removeValue(forKey: centralID)
@@ -484,8 +501,22 @@ private var debugAcknowledgmentEnabled = true
                 centralID
             )
 
-            delegate?.peripheralDidFinishEnqueuing(
-                to: centralID
+            sendLoopGate.notifyDrained(
+                peer: centralID, token: loopToken,
+                notify: { self.delegate?.peripheralDidFinishEnqueuing(to: centralID) },
+                hasPending: {
+                    self.notificationQueues[centralID]?.isEmpty == false &&
+                    self.messageCharacteristic === characteristic &&
+                    self.subscribedCentrals[centralID] != nil
+                },
+                resume: {
+                    // Arm the watchdog before deferring. Avoid recursive delegate drains.
+                    self.startNotificationTimeout(for: centralID)
+                    Task { @MainActor [weak self] in
+                        guard let self, let current = self.messageCharacteristic else { return }
+                        self.sendNextNotification(to: centralID, characteristic: current)
+                    }
+                }
             )
         }
         else if didSendPacket ||
@@ -496,6 +527,86 @@ private var debugAcknowledgmentEnabled = true
         }
     }
     
+    // Actual ACK cleanup and terminal callback, also used by offline tests.
+    func handleAcknowledgment(messageID: UUID, from centralID: UUID) {
+        // 送信待ちのmessageIDと照合
+        if var pending = pendingOutgoingAcknowledgments[centralID],
+           sendLedger.canAcceptACK(wire: messageID, peer: centralID),
+           pending.remove(messageID) != nil {
+
+            // ACK待機状態を更新
+            if pending.isEmpty {
+                pendingOutgoingAcknowledgments.removeValue(
+                    forKey: centralID
+                )
+            } else {
+                pendingOutgoingAcknowledgments[centralID] = pending
+            }
+
+            print(
+                "[BLEPeripheral] ACK matched:",
+                messageID,
+                "from:",
+                centralID
+            )
+            
+            // ACK受信済みメッセージの再送データを削除
+            if var retryPackets = outgoingRetryPackets[centralID] {
+
+                retryPackets.removeValue(forKey: messageID)
+
+                if retryPackets.isEmpty {
+                    outgoingRetryPackets.removeValue(
+                        forKey: centralID
+                    )
+                } else {
+                    outgoingRetryPackets[centralID] = retryPackets
+                }
+            }
+            
+            // ACK受信済みメッセージの再送回数を削除
+            if var retryCounts = outgoingRetryCounts[centralID] {
+
+                retryCounts.removeValue(forKey: messageID)
+
+                if retryCounts.isEmpty {
+                    outgoingRetryCounts.removeValue(
+                        forKey: centralID
+                    )
+                } else {
+                    outgoingRetryCounts[centralID] = retryCounts
+                }
+            }
+            
+            cancelOutgoingAcknowledgmentTimeout(
+                messageID: messageID,
+                for: centralID
+            )
+
+            notificationQueues[centralID]?.removeAll {
+                $0.kind == .message && $0.messageID == messageID
+            }
+            if notificationQueues[centralID]?.isEmpty == true {
+                notificationQueues.removeValue(forKey: centralID)
+                cancelNotificationTimeout(for: centralID)
+            }
+            if let callerID = sendLedger.finish(wire: messageID, peer: centralID) {
+                delegate?.peripheralDidReceiveAcknowledgment(
+                    messageID: callerID, from: centralID
+                )
+            }
+        } else {
+
+            print(
+                "[BLEPeripheral] Unknown ACK:",
+                messageID,
+                "from:",
+                centralID
+            )
+        }
+
+    }
+
     private func handleReceivedPacket(_ data: Data,
                                       from central: CBCentral)
     {
@@ -532,7 +643,7 @@ private var debugAcknowledgmentEnabled = true
     }
     
     
-    private func cleanupAllConnections()
+    private func cleanupAllConnections(beforeFailures: () -> Void = {})
     {
         // 失敗通知対象のメッセージをまとめる
         var pendingMessages: [UUID: Set<UUID>] = [:]
@@ -591,10 +702,11 @@ private var debugAcknowledgmentEnabled = true
 
         // ACKタイマー管理情報を初期化
         outgoingAcknowledgmentTimeoutTasks.removeAll()
+        outgoingACKTimerIDs.removeAll()
 
 
         // 送信中フラグをすべて解除
-        sendingCentrals.removeAll()
+        sendLoopGate.invalidateAll()
 
         // 受信状態を初期化
         messageAssembler.resetAllPendingMessages()
@@ -603,16 +715,14 @@ private var debugAcknowledgmentEnabled = true
         subscribedCentrals.removeAll()
 
         // 内部状態を初期化した後で失敗通知
-        for (centralID, messageIDs) in pendingMessages
-        {
-            for messageID in messageIDs
-            {
-                delegate?.peripheralDidFailToSend(
-                    messageID: messageID,
-                    to: centralID,
-                    error: BLESendError.disconnected
-                )
-            }
+        let failed = pendingMessages.flatMap { centralID, ids in
+            ids.compactMap { sendLedger.prepareFailure(wire: $0, peer: centralID) }
+        }
+        sendLedger.deliverFailures(failed, afterStateUpdate: beforeFailures) { failure in
+            delegate?.peripheralDidFailToSend(
+                messageID: failure.messageID, to: failure.peer,
+                error: BLESendError.disconnected
+            )
         }
 
         print("BLE peripheral connections cleaned up")
@@ -621,7 +731,7 @@ private var debugAcknowledgmentEnabled = true
     private func notificationQueueSize(for centralID: UUID) -> Int
     {
         notificationQueues[centralID]?.reduce(0) {
-            $0 + $1.data.count
+            $0 + ($1.kind == .message ? $1.data.count : 0)
         } ?? 0
     }
     
@@ -665,7 +775,7 @@ private var debugAcknowledgmentEnabled = true
             ) ?? []
 
             self.cancelNotificationTimeout(for: centralID)
-            self.sendingCentrals.remove(centralID)
+            self.sendLoopGate.invalidate(peer: centralID)
 
             let messageIDs = Set(
                 failedItems
@@ -720,10 +830,12 @@ private var debugAcknowledgmentEnabled = true
             }
 
 
-            for messageID in messageIDs {
+            for wireID in messageIDs { self.cancelOutgoingAcknowledgmentTimeout(messageID: wireID, for: centralID) }
+            let failed = messageIDs.compactMap { self.sendLedger.prepareFailure(wire: $0, peer: centralID) }
+            self.sendLedger.deliverFailures(failed) { failure in
                 self.delegate?.peripheralDidFailToSend(
-                    messageID: messageID,
-                    to: centralID,
+                    messageID: failure.messageID,
+                    to: failure.peer,
                     error: BLESendError.notificationTimeout
                 )
             }
@@ -833,14 +945,13 @@ guard debugAcknowledgmentEnabled else {
             throw BLETransportError.messageTooLarge
         }
 
-        let currentSize = notificationQueueSize(for: centralID)
-
-        guard data.count <= maxNotificationQueueBytes,
-              currentSize <= maxNotificationQueueBytes - data.count
-        else {
-            throw BLETransportError.messageTooLarge
+        // ACK budget is independent of the data queue budget.
+        let controls = (notificationQueues[centralID] ?? []).filter { $0.kind == .acknowledgment }
+        if controls.contains(where: { $0.messageID == messageID }) { return }
+        guard controls.count < 128,
+              notificationQueues.values.reduce(0, { $0 + $1.filter { $0.kind == .acknowledgment }.count }) < 512 else {
+            throw BLESendError.queueFull
         }
-
         let item = NotificationItem(
             messageID: messageID,
             data: data,
@@ -859,6 +970,8 @@ guard debugAcknowledgmentEnabled else {
         messageID: UUID,
         for centralID: UUID
     ) {
+        outgoingACKTimerIDs[centralID]?.removeValue(forKey: messageID)
+        if outgoingACKTimerIDs[centralID]?.isEmpty == true { outgoingACKTimerIDs.removeValue(forKey: centralID) }
         guard var tasks = outgoingAcknowledgmentTimeoutTasks[centralID]
         else {
             return
@@ -894,8 +1007,13 @@ guard debugAcknowledgmentEnabled else {
             for: centralID
         )
 
+        guard let generation = sendLedger.generation(wire: messageID, peer: centralID) else { return }
+        let timerID = UUID()
+        outgoingACKTimerIDs[centralID, default: [:]][messageID] = timerID
         let task = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self,
+                  self.outgoingACKTimerIDs[centralID]?[messageID] == timerID,
+                  self.sendLedger.generation(wire: messageID, peer: centralID) == generation else { return }
 
             // まだACK待機中か確認
             guard self.pendingOutgoingAcknowledgments[centralID]?
@@ -972,11 +1090,11 @@ guard debugAcknowledgmentEnabled else {
                 }
 
                 // ACKタイムアウトによる送信失敗を通知
-                self.delegate?.peripheralDidFailToSend(
-                    messageID: messageID,
-                    to: centralID,
-                    error: BLESendError.acknowledgmentTimeout
-                )
+                if let callerID = self.sendLedger.finish(wire: messageID, peer: centralID) {
+                    self.delegate?.peripheralDidFailToSend(
+                        messageID: callerID, to: centralID, error: BLESendError.acknowledgmentTimeout
+                    )
+                }
             }
         }
 
@@ -1095,9 +1213,12 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             advertisingLocalNameAtStart = nil
 
             // Bluetoothが使用できない場合は通信状態を破棄
-            cleanupAllConnections()
+            cleanupAllConnections {
+                self.delegate?.peripheralDidUpdateState(state)
+            }
+            return
         }
-        
+
         delegate?.peripheralDidUpdateState(state)
     }
     
@@ -1134,6 +1255,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         {
             
             guard request.characteristic.uuid == BLEUUID.message,
+                  messageCharacteristic != nil,
                   request.offset == 0,
                   let data = request.value
             else {
@@ -1154,72 +1276,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
 
                     let centralID = request.central.identifier
 
-                    // 送信待ちのmessageIDと照合
-                    if var pending = pendingOutgoingAcknowledgments[centralID],
-                       pending.remove(ack.messageID) != nil {
-
-                        // ACK待機状態を更新
-                        if pending.isEmpty {
-                            pendingOutgoingAcknowledgments.removeValue(
-                                forKey: centralID
-                            )
-                        } else {
-                            pendingOutgoingAcknowledgments[centralID] = pending
-                        }
-
-                        print(
-                            "[BLEPeripheral] ACK matched:",
-                            ack.messageID,
-                            "from:",
-                            centralID
-                        )
-                        
-                        // ACK受信済みメッセージの再送データを削除
-                        if var retryPackets = outgoingRetryPackets[centralID] {
-
-                            retryPackets.removeValue(forKey: ack.messageID)
-
-                            if retryPackets.isEmpty {
-                                outgoingRetryPackets.removeValue(
-                                    forKey: centralID
-                                )
-                            } else {
-                                outgoingRetryPackets[centralID] = retryPackets
-                            }
-                        }
-                        
-                        // ACK受信済みメッセージの再送回数を削除
-                        if var retryCounts = outgoingRetryCounts[centralID] {
-
-                            retryCounts.removeValue(forKey: ack.messageID)
-
-                            if retryCounts.isEmpty {
-                                outgoingRetryCounts.removeValue(
-                                    forKey: centralID
-                                )
-                            } else {
-                                outgoingRetryCounts[centralID] = retryCounts
-                            }
-                        }
-                        
-                        cancelOutgoingAcknowledgmentTimeout(
-                            messageID: ack.messageID,
-                            for: centralID
-                        )
-
-                        delegate?.peripheralDidReceiveAcknowledgment(
-                            messageID: ack.messageID,
-                            from: centralID
-                        )
-                    } else {
-
-                        print(
-                            "[BLEPeripheral] Unknown ACK:",
-                            ack.messageID,
-                            "from:",
-                            centralID
-                        )
-                    }
+                    handleAcknowledgment(messageID: ack.messageID, from: centralID)
 
                     peripheral.respond(
                         to: request,
@@ -1236,10 +1293,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                     // 分割パケットをデコード
                     let packet = try BLEMessagePacket.decode(from: data)
                     
-                    if messageAssembler.isMessageCompleted(
-                        messageID: packet.messageID,
-                        from: request.central.identifier
-                    ) {
+                    if messageAssembler.isDuplicatePacket(packet, from: request.central.identifier) {
                         if packet.chunkIndex == packet.totalChunks - 1 {
                             do {
                                 try sendAcknowledgment(
@@ -1409,7 +1463,8 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   central: CBCentral,
                                   didSubscribeTo characteristic: CBCharacteristic)
     {
-        guard characteristic.uuid == BLEUUID.message
+        guard characteristic.uuid == BLEUUID.message,
+              messageCharacteristic != nil
         else
         {
             return
@@ -1431,14 +1486,18 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   central: CBCentral,
                                   didUnsubscribeFrom characteristic: CBCharacteristic)
     {
-        guard characteristic.uuid == BLEUUID.message
+        guard characteristic.uuid == BLEUUID.message,
+              messageCharacteristic != nil
         else
         {
             return
         }
 
-        let centralID = central.identifier
+        handleUnsubscribe(centralID: central.identifier)
+    }
 
+    // Actual unsubscribe cleanup; native callback validates the characteristic first.
+    func handleUnsubscribe(centralID: UUID) {
         // 購読デバイスを削除
         subscribedCentrals.removeValue(forKey: centralID)
 
@@ -1477,6 +1536,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         cancelNotificationTimeout(for: centralID)
         
         // このCentralのACKタイムアウトをすべて解除
+        outgoingACKTimerIDs.removeValue(forKey: centralID)
         if let tasks = outgoingAcknowledgmentTimeoutTasks.removeValue(
             forKey: centralID
         ) {
@@ -1486,23 +1546,25 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         }
 
         // 送信中フラグを解除
-        sendingCentrals.remove(centralID)
+        sendLoopGate.invalidate(peer: centralID)
 
         messageAssembler.resetPendingMessages(for: centralID)
         
         // 内部状態の初期化後に失敗通知
-        for messageID in pendingMessageIDs {
+        let failed = pendingMessageIDs.compactMap { sendLedger.prepareFailure(wire: $0, peer: centralID) }
+        // Publish route removal before terminal callbacks can reenter.
+        sendLedger.deliverFailures(failed, afterStateUpdate: {
+            delegate?.peripheralDidUnsubscribe(centralID: centralID)
+        }) { failure in
             delegate?.peripheralDidFailToSend(
-                messageID: messageID,
-                to: centralID,
+                messageID: failure.messageID,
+                to: failure.peer,
                 error: BLESendError.disconnected
             )
         }
 
         print("[BLEPeripheral] Message assembler reset:", centralID)
         
-        // 購読解除をManagerへ通知
-        delegate?.peripheralDidUnsubscribe(centralID: centralID)
 
         print("BLE central unsubscribed:", centralID)
     }
