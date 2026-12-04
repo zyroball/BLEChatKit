@@ -67,7 +67,8 @@ private var debugAcknowledgmentEnabled = true
     private let maxOutgoingRetryCount = 3
     // Central・messageIDごとのACKタイムアウトタスク
     private var outgoingAcknowledgmentTimeoutTasks: [UUID: [UUID: DispatchWorkItem]] = [:]
-    private var sendingCentrals: Set<UUID> = []
+    private var sendingCentrals: [UUID: UUID] = [:]
+    private var outgoingACKTimerIDs: [UUID: [UUID: UUID]] = [:]
     public weak var delegate: BLEPeripheralDelegate?
     private var subscribedCentrals: [UUID: CBCentral] = [:]
     private var notificationTimeoutTasks: [UUID: DispatchWorkItem] = [:]
@@ -289,7 +290,7 @@ private var debugAcknowledgmentEnabled = true
         let packets = try BLEMessagePacketBuilder.build(
             message: message,
             chunkSize: chunkSize,
-            messageID: UUID()
+            messageID: callerID
         )
         
         guard let messageID = packets.first?.messageID else {
@@ -387,7 +388,7 @@ private var debugAcknowledgmentEnabled = true
                notificationQueues[centralID]?.count ?? 0
            )
         // 同じCentralへの送信処理が実行中なら終了
-        guard !sendingCentrals.contains(centralID)
+        guard sendingCentrals[centralID] == nil
         else
         {
             return
@@ -405,15 +406,20 @@ private var debugAcknowledgmentEnabled = true
             return
         }
         
-        sendingCentrals.insert(centralID)
-
-        defer
-        {
-            sendingCentrals.remove(centralID)
+        let loopToken = UUID()
+        sendingCentrals[centralID] = loopToken
+        defer {
+            if sendingCentrals[centralID] == loopToken {
+                sendingCentrals.removeValue(forKey: centralID)
+            }
         }
 
         var didSendPacket = false
         while let item = notificationQueues[centralID]?.first {
+            guard sendingCentrals[centralID] == loopToken,
+                  messageCharacteristic === characteristic,
+                  subscribedCentrals[centralID] != nil else { return }
+            let generation = sendLedger.generation(wire: item.messageID, peer: centralID)
 
             let success = peripheralManager.updateValue(
                 item.data,
@@ -455,8 +461,11 @@ private var debugAcknowledgmentEnabled = true
                 )
             }
 
-            guard messageCharacteristic === characteristic, subscribedCentrals[centralID] === central else { return }
-            if isFinal, let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
+            guard sendingCentrals[centralID] == loopToken,
+                  messageCharacteristic === characteristic, subscribedCentrals[centralID] != nil else { return }
+            if isFinal, let generation,
+               sendLedger.generation(wire: item.messageID, peer: centralID) == generation,
+               let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
 
                 print(
                     "[BLEPeripheral] Message enqueue completed:",
@@ -473,6 +482,8 @@ private var debugAcknowledgmentEnabled = true
                     to: centralID
                 )
             }
+            guard sendingCentrals[centralID] == loopToken,
+                  messageCharacteristic === characteristic, subscribedCentrals[centralID] != nil else { return }
 
             if notificationQueues[centralID]?.isEmpty == true {
                 notificationQueues.removeValue(forKey: centralID)
@@ -595,6 +606,7 @@ private var debugAcknowledgmentEnabled = true
 
         // ACKタイマー管理情報を初期化
         outgoingAcknowledgmentTimeoutTasks.removeAll()
+        outgoingACKTimerIDs.removeAll()
 
 
         // 送信中フラグをすべて解除
@@ -670,7 +682,7 @@ private var debugAcknowledgmentEnabled = true
             ) ?? []
 
             self.cancelNotificationTimeout(for: centralID)
-            self.sendingCentrals.remove(centralID)
+            self.sendingCentrals.removeValue(forKey: centralID)
 
             let messageIDs = Set(
                 failedItems
@@ -865,6 +877,8 @@ guard debugAcknowledgmentEnabled else {
         messageID: UUID,
         for centralID: UUID
     ) {
+        outgoingACKTimerIDs[centralID]?.removeValue(forKey: messageID)
+        if outgoingACKTimerIDs[centralID]?.isEmpty == true { outgoingACKTimerIDs.removeValue(forKey: centralID) }
         guard var tasks = outgoingAcknowledgmentTimeoutTasks[centralID]
         else {
             return
@@ -900,8 +914,13 @@ guard debugAcknowledgmentEnabled else {
             for: centralID
         )
 
+        guard let generation = sendLedger.generation(wire: messageID, peer: centralID) else { return }
+        let timerID = UUID()
+        outgoingACKTimerIDs[centralID, default: [:]][messageID] = timerID
         let task = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self,
+                  self.outgoingACKTimerIDs[centralID]?[messageID] == timerID,
+                  self.sendLedger.generation(wire: messageID, peer: centralID) == generation else { return }
 
             // まだACK待機中か確認
             guard self.pendingOutgoingAcknowledgments[centralID]?
@@ -1140,7 +1159,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         {
             
             guard request.characteristic.uuid == BLEUUID.message,
-                  request.characteristic === messageCharacteristic,
+                  messageCharacteristic != nil,
                   request.offset == 0,
                   let data = request.value
             else {
@@ -1426,7 +1445,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   didSubscribeTo characteristic: CBCharacteristic)
     {
         guard characteristic.uuid == BLEUUID.message,
-              characteristic === messageCharacteristic
+              messageCharacteristic != nil
         else
         {
             return
@@ -1449,7 +1468,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   didUnsubscribeFrom characteristic: CBCharacteristic)
     {
         guard characteristic.uuid == BLEUUID.message,
-              characteristic === messageCharacteristic
+              messageCharacteristic != nil
         else
         {
             return
@@ -1495,6 +1514,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         cancelNotificationTimeout(for: centralID)
         
         // このCentralのACKタイムアウトをすべて解除
+        outgoingACKTimerIDs.removeValue(forKey: centralID)
         if let tasks = outgoingAcknowledgmentTimeoutTasks.removeValue(
             forKey: centralID
         ) {
@@ -1504,7 +1524,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         }
 
         // 送信中フラグを解除
-        sendingCentrals.remove(centralID)
+        sendingCentrals.removeValue(forKey: centralID)
 
         messageAssembler.resetPendingMessages(for: centralID)
         

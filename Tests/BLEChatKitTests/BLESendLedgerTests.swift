@@ -9,7 +9,7 @@ final class BLESendLedgerTests: XCTestCase {
             try ledger.reserve(message: first, wire: first, peer: peer, bytes: 10)
             XCTAssertThrowsError(try ledger.reserve(message: second, wire: second, peer: peer, bytes: 1))
             try ledger.reserve(message: second, wire: second, peer: other, bytes: 5)
-            XCTAssertThrowsError(try ledger.reserve(message: UUID(), wire: UUID(), peer: other, bytes: 1))
+            XCTAssertThrowsError(try ledger.reserve(message: first, wire: first, peer: other, bytes: 1))
             XCTAssertEqual(ledger.reservedBytes, 15)
             XCTAssertEqual(ledger.finish(wire: first, peer: peer), first)
             XCTAssertNil(ledger.finish(wire: first, peer: peer))
@@ -17,66 +17,74 @@ final class BLESendLedgerTests: XCTestCase {
         }
     }
 
-    func testDuplicateAndRetention() async throws {
+    func testDuplicateAndImmediateRetryWithSameWireID() async throws {
         try await MainActor.run {
-            var now: TimeInterval = 0
-            let ledger = BLESendLedger(retention: 300, now: { now })
-            let peer = UUID(), other = UUID(), id = UUID(), wire = UUID()
-            try ledger.reserve(message: id, wire: wire, peer: peer, bytes: 5)
-            XCTAssertThrowsError(try ledger.reserve(message: id, wire: UUID(), peer: peer, bytes: 9))
-            try ledger.reserve(message: id, wire: UUID(), peer: other, bytes: 9)
-            XCTAssertEqual(ledger.finish(wire: wire, peer: peer), id)
-            now = 299
-            XCTAssertThrowsError(try ledger.reserve(message: id, wire: UUID(), peer: peer, bytes: 5))
-            now = 300
-            try ledger.reserve(message: id, wire: UUID(), peer: peer, bytes: 5)
+            let ledger = BLESendLedger()
+            let peer = UUID(), id = UUID()
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 5)
+            XCTAssertThrowsError(try ledger.reserve(message: id, wire: id, peer: peer, bytes: 5))
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 5)
+            XCTAssertEqual(ledger.callerID(wire: id, peer: peer), id)
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
         }
     }
 
     func testHistoryDoesNotBlockNewSends() async throws {
         try await MainActor.run {
-            let ledger = BLESendLedger(now: { 0 })
+            let ledger = BLESendLedger()
             let peer = UUID()
-            for _ in 0..<1_001 {
-                let id = UUID(), wire = UUID()
-                try ledger.reserve(message: id, wire: wire, peer: peer, bytes: 1)
-                XCTAssertEqual(ledger.finish(wire: wire, peer: peer), id)
+            for _ in 0..<2_001 {
+                let id = UUID()
+                try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+                XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
             }
             XCTAssertEqual(ledger.reservedBytes, 0)
-            try ledger.reserve(message: UUID(), wire: UUID(), peer: UUID(), bytes: 1)
+            let next = UUID()
+            try ledger.reserve(message: next, wire: next, peer: UUID(), bytes: 1)
         }
     }
 
-    func testLateAndEarlyACKCannotCompleteReusedCallerID() async throws {
+    func testRetryGenerationAndACKGate() async throws {
         try await MainActor.run {
-            let ledger = BLESendLedger(recentLimit: 0)
-            let peer = UUID(), caller = UUID(), oldWire = UUID(), newWire = UUID()
-            try ledger.reserve(message: caller, wire: oldWire, peer: peer, bytes: 1)
-            XCTAssertFalse(ledger.canAcceptACK(wire: oldWire, peer: peer))
-            ledger.markFinalSubmitted(wire: oldWire, peer: peer)
-            XCTAssertTrue(ledger.canAcceptACK(wire: oldWire, peer: peer))
-            XCTAssertEqual(ledger.finish(wire: oldWire, peer: peer), caller)
-            try ledger.reserve(message: caller, wire: newWire, peer: peer, bytes: 1)
-            XCTAssertFalse(ledger.canAcceptACK(wire: oldWire, peer: peer))
-            XCTAssertNil(ledger.finish(wire: oldWire, peer: peer))
-            XCTAssertFalse(ledger.canAcceptACK(wire: newWire, peer: peer))
-            ledger.markFinalSubmitted(wire: newWire, peer: peer)
-            XCTAssertTrue(ledger.canAcceptACK(wire: newWire, peer: peer))
-            XCTAssertEqual(ledger.finish(wire: newWire, peer: peer), caller)
-            XCTAssertNil(ledger.finish(wire: newWire, peer: peer))
+            let ledger = BLESendLedger()
+            let peer = UUID(), other = UUID(), id = UUID()
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+            let old = ledger.generation(wire: id, peer: peer)
+            XCTAssertNotNil(old)
+            XCTAssertFalse(ledger.canAcceptACK(wire: id, peer: peer))
+            ledger.markFinalSubmitted(wire: id, peer: peer)
+            XCTAssertTrue(ledger.canAcceptACK(wire: id, peer: peer))
+            XCTAssertFalse(ledger.canAcceptACK(wire: id, peer: other))
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+            XCTAssertNotEqual(ledger.generation(wire: id, peer: peer), old)
+            XCTAssertFalse(ledger.canAcceptACK(wire: id, peer: peer))
+            ledger.markFinalSubmitted(wire: id, peer: peer)
+            XCTAssertTrue(ledger.canAcceptACK(wire: id, peer: peer))
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+            XCTAssertNil(ledger.finish(wire: id, peer: peer))
         }
     }
 
     func testActiveCountLimits() async throws {
         try await MainActor.run {
             let ledger = BLESendLedger(peerCount: 1, totalCount: 2)
-            let peer = UUID(), other = UUID(), id = UUID(), wire = UUID()
-            try ledger.reserve(message: id, wire: wire, peer: peer, bytes: 1)
-            XCTAssertThrowsError(try ledger.reserve(message: UUID(), wire: UUID(), peer: peer, bytes: 1))
-            try ledger.reserve(message: UUID(), wire: UUID(), peer: other, bytes: 1)
+            let peer = UUID(), other = UUID(), id = UUID(), second = UUID(), third = UUID()
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+            XCTAssertThrowsError(try ledger.reserve(message: second, wire: second, peer: peer, bytes: 1))
+            try ledger.reserve(message: id, wire: id, peer: other, bytes: 1)
+            XCTAssertThrowsError(try ledger.reserve(message: third, wire: third, peer: UUID(), bytes: 1))
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+            try ledger.reserve(message: second, wire: second, peer: peer, bytes: 1)
+        }
+    }
+
+    func testRejectMismatchedWireID() async throws {
+        await MainActor.run {
+            let ledger = BLESendLedger()
             XCTAssertThrowsError(try ledger.reserve(message: UUID(), wire: UUID(), peer: UUID(), bytes: 1))
-            XCTAssertEqual(ledger.finish(wire: wire, peer: peer), id)
-            try ledger.reserve(message: UUID(), wire: UUID(), peer: peer, bytes: 1)
+            XCTAssertEqual(ledger.reservedBytes, 0)
         }
     }
 
@@ -93,5 +101,22 @@ final class BLESendLedgerTests: XCTestCase {
         queue.removePackets(messageID: id, for: peer)
         XCTAssertEqual(queue.count(for: peer), 1)
         XCTAssertTrue(queue.peek(for: peer)?.isControl == true)
+    }
+
+    func testTerminalInFlightPacketMustDrainBeforeIDReuse() async throws {
+        try await MainActor.run {
+            let ledger = BLESendLedger(), queue = BLEOutgoingPacketQueue()
+            let peer = UUID(), id = UUID()
+            let packet = BLEOutgoingPacketQueue.OutgoingPacket(messageID: id, data: Data([1]), isLastChunk: true)
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+            queue.enqueue([packet], for: peer)
+            ledger.markFinalSubmitted(wire: id, peer: peer)
+            queue.removePackets(messageID: id, for: peer, preservingFirstPacket: true)
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+            XCTAssertTrue(queue.contains(messageID: id, for: peer))
+            XCTAssertNotNil(queue.dequeue(for: peer))
+            XCTAssertFalse(queue.contains(messageID: id, for: peer))
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+        }
     }
 }
