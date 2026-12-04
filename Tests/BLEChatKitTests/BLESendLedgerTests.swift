@@ -119,4 +119,47 @@ final class BLESendLedgerTests: XCTestCase {
             try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
         }
     }
+
+    // Simulates a legacy receiver: first ACK is lost, caller retries with the
+    // same ID, receiver suppresses delivery and returns an ACK for that ID.
+    func testLegacyReceiverDeduplicatesApplicationRetryAfterLostACK() async throws {
+        try await MainActor.run {
+            let ledger = BLESendLedger()
+            let assembler = BLEMessageAssembler()
+            let peer = UUID(), id = UUID()
+            let message = "HELLO WORLD"
+            let first = try BLEMessagePacketBuilder.build(message: message, chunkSize: 5, messageID: id)
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 100)
+            var deliveries = 0
+            for packet in first {
+                let decoded = try BLEMessagePacket.decode(from: packet.encode())
+                XCTAssertEqual(decoded.messageID, id)
+                if let data = assembler.append(decoded, from: peer) {
+                    XCTAssertEqual(data, Data(message.utf8))
+                    assembler.markMessageCompleted(messageID: id, from: peer)
+                    deliveries += 1
+                }
+            }
+            ledger.markFinalSubmitted(wire: id, peer: peer)
+            // ACK lost: the sender eventually reports failure and releases its reservation.
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+            assembler.resetPendingMessages(for: peer)
+            let retry = try BLEMessagePacketBuilder.build(message: message, chunkSize: 4, messageID: id)
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 100)
+            XCTAssertFalse(ledger.canAcceptACK(wire: id, peer: peer))
+            for packet in retry {
+                let decoded = try BLEMessagePacket.decode(from: packet.encode())
+                XCTAssertEqual(decoded.messageID, id)
+                XCTAssertTrue(assembler.isMessageCompleted(messageID: decoded.messageID, from: peer))
+                if assembler.append(decoded, from: peer) != nil { deliveries += 1 }
+            }
+            ledger.markFinalSubmitted(wire: id, peer: peer)
+            let ack = try BLEAcknowledgmentPacket.decode(from: BLEAcknowledgmentPacket(messageID: id).encode())
+            XCTAssertTrue(ledger.canAcceptACK(wire: ack.messageID, peer: peer))
+            XCTAssertEqual(ledger.finish(wire: ack.messageID, peer: peer), id)
+            XCTAssertNil(ledger.finish(wire: ack.messageID, peer: peer))
+            XCTAssertEqual(deliveries, 1)
+            XCTAssertEqual(ledger.reservedBytes, 0)
+        }
+    }
 }
