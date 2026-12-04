@@ -120,6 +120,13 @@ private var debugAcknowledgmentEnabled = true
         )
     }
 
+    // Internal offline constructor for deterministic integration tests.
+    // Do not call radio operations on this instance.
+    init(offlineForTesting: Bool) {
+        precondition(offlineForTesting)
+        super.init()
+    }
+
     public func startAdvertising()
     {
         advertisingRequested = true
@@ -1273,10 +1280,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                     // 分割パケットをデコード
                     let packet = try BLEMessagePacket.decode(from: data)
                     
-                    if messageAssembler.isMessageCompleted(
-                        messageID: packet.messageID,
-                        from: request.central.identifier
-                    ) {
+                    if messageAssembler.isDuplicatePacket(packet, from: request.central.identifier) {
                         if packet.chunkIndex == packet.totalChunks - 1 {
                             do {
                                 try sendAcknowledgment(
