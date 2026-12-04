@@ -50,6 +50,17 @@ public final class BLEChatManager
 
         central = BLECentral()
         peripheral = BLEPeripheral()
+        configureTransports()
+    }
+
+    // Internal integration seam; native instances are still the public default.
+    init(central: BLECentral, peripheral: BLEPeripheral) {
+        self.central = central
+        self.peripheral = peripheral
+        configureTransports()
+    }
+
+    private func configureTransports() {
         let ledger = BLESendLedger()
         central.sendLedger = ledger
         peripheral.sendLedger = ledger
@@ -168,40 +179,28 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
                      to deviceID: UUID,
                      messageID: UUID = UUID()) throws -> Bool
     {
-        let canSendAsCentral =
-            readyCentralDeviceIDs.contains(deviceID)
-
-        let canSendAsPeripheral =
-            peripheralCentralIDs.contains(deviceID)
-
-        // 両方の送信経路が存在する場合
-        // Central側を優先する
-        if canSendAsCentral
-        {
+        try sendUsingReadyRoute(to: deviceID, centralSend: {
             print("[BLEChatKit] Central chunked send:", deviceID)
-            try central.sendChunked(
-                message,
-                to: deviceID,
-                messageID: messageID
-            )
-
+            try central.sendChunked(message, to: deviceID, messageID: messageID)
             return true
-        }
+        }, peripheralSend: {
+            try peripheral.send(message, to: deviceID, messageID: messageID)
+        })
+    }
 
-        // Peripheral側の通知送信
-        if canSendAsPeripheral
-        {
-            return try peripheral.send(
-                message,
-                to: deviceID,
-                messageID: messageID
-            )
+    // Production route selection with testable transport boundaries.
+    func sendUsingReadyRoute(to deviceID: UUID,
+                             centralSend: () throws -> Bool,
+                             peripheralSend: () throws -> Bool) rethrows -> Bool {
+        if readyCentralDeviceIDs.contains(deviceID) {
+            return try centralSend()
         }
-
-        // 送信できる経路がない
+        if peripheralCentralIDs.contains(deviceID) {
+            return try peripheralSend()
+        }
         return false
     }
-    
+
     public func setAdvertisementLocalName(_ name: String?) {
         peripheral.setAdvertisementLocalName(name)
     }
