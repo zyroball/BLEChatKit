@@ -52,4 +52,19 @@ final class BLESendLedgerTests: XCTestCase {
             try ledger.reserve(message: UUID(), peer: peer, bytes: 1)
         }
     }
+
+    func testControlPacketsAreNotLogicalMessages() {
+        let queue = BLEOutgoingPacketQueue()
+        let peer = UUID(), id = UUID()
+        let control = BLEOutgoingPacketQueue.OutgoingPacket(messageID: id, data: Data([1]), isLastChunk: false, isControl: true)
+        let message = BLEOutgoingPacketQueue.OutgoingPacket(messageID: id, data: Data([2]), isLastChunk: true)
+        queue.enqueue([control], for: peer)
+        XCTAssertFalse(queue.contains(messageID: id, for: peer))
+        XCTAssertTrue(queue.messageIDs(for: peer).isEmpty)
+        XCTAssertFalse(queue.canEnqueueControl(messageID: id, for: peer))
+        queue.enqueue([message], for: peer)
+        queue.removePackets(messageID: id, for: peer)
+        XCTAssertEqual(queue.count(for: peer), 1)
+        XCTAssertTrue(queue.peek(for: peer)?.isControl == true)
+    }
 }
