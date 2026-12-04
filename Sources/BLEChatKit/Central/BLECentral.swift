@@ -80,6 +80,13 @@ public final class BLECentral: NSObject
     }
     
     
+    // Internal offline constructor for deterministic integration tests.
+    // Do not call radio operations on this instance.
+    init(offlineForTesting: Bool) {
+        precondition(offlineForTesting)
+        super.init()
+    }
+
     public func disconnectAllActivePeripherals() {
 
         let activeDeviceIDs = discoveredPeripherals.compactMap {
@@ -463,6 +470,12 @@ public func debugEnableNotification(for deviceID: UUID) {
             messageID: callerID
         )
 
+        try enqueueMessagePackets(packets, callerID: callerID, to: deviceID)
+        sendNextPacket(to: deviceID)
+    }
+
+    // Shared admission path: tests can stage real packets without CoreBluetooth.
+    func enqueueMessagePackets(_ packets: [BLEMessagePacket], callerID: UUID, to deviceID: UUID) throws {
         print(
             "[BLECentral] Chunk count:",
             packets.count
@@ -502,8 +515,6 @@ public func debugEnableNotification(for deviceID: UUID) {
         outgoingPacketQueue.enqueue(outgoingPackets,
                                     for: deviceID)
 
-        // 送信中でなければ送信開始
-        sendNextPacket(to: deviceID)
     }
     
     private func cleanupConnection(for deviceID: UUID) {
@@ -1338,14 +1349,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: discoveryError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: discoveryError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
 
             return
         }
@@ -1376,14 +1382,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: serviceError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: serviceError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
             
             disconnect(from: deviceID)
 
@@ -1421,14 +1422,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: discoveryError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: discoveryError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
 
             return
         }
@@ -1448,14 +1444,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: characteristicError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
+            failPendingMessages(for: deviceID, error: characteristicError) {
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+            }
 
             return
         }
@@ -1480,14 +1471,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                     ]
                 )
 
-                failPendingMessages(
-                    for: deviceID,
-                    error: propertyError
-                )
-
-                delegate?.centralDidBecomeNotReady(
-                    deviceID: deviceID
-                )
+                failPendingMessages(for: deviceID, error: propertyError) {
+                    delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+                }
 
                 return
             }
@@ -1628,6 +1614,27 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             subscribingNotificationDevices.remove(deviceID)
         }
 
+        guard handleNotificationState(for: deviceID,
+                                      isNotifying: characteristic.isNotifying,
+                                      error: error) else { return }
+        
+        guard peripheral.state == .connected,
+              !disconnectingDevices.contains(deviceID)
+        else {
+            print(
+                "[BLECentral] Ready skipped (disconnected):",
+                deviceID
+            )
+            return
+        }
+
+        delegate?.centralDidBecomeReady(deviceID: deviceID)
+    }
+    
+    /// Shared by the real callback and offline integration tests after the
+    /// callback's characteristic identity has been validated.
+    @discardableResult
+    func handleNotificationState(for deviceID: UUID, isNotifying: Bool, error: Error?) -> Bool {
         if let error {
             print(
                 "[BLECentral] Notification error:",
@@ -1640,10 +1647,10 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 disconnectDueToError(from: deviceID)
             }
 
-            return
+            return false
         }
         
-        guard characteristic.isNotifying else {
+        guard isNotifying else {
             print(
                 "[BLECentral] Notification disabled:",
                 deviceID
@@ -1663,22 +1670,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 delegate?.centralDidBecomeNotReady(deviceID: deviceID)
                 disconnectDueToError(from: deviceID)
             }
-            return
+            return false
         }
         
-        guard peripheral.state == .connected,
-              !disconnectingDevices.contains(deviceID)
-        else {
-            print(
-                "[BLECentral] Ready skipped (disconnected):",
-                deviceID
-            )
-            return
-        }
-
-        delegate?.centralDidBecomeReady(deviceID: deviceID)
+        return true
     }
-    
+
     public func peripheral(_ peripheral: CBPeripheral,
                            didUpdateValueFor characteristic: CBCharacteristic,
                            error: Error?)
@@ -1775,10 +1772,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 let packet = try BLEMessagePacket.decode(from: data)
                 
                 // 受信完了済みのメッセージは重複処理しない
-                if messageAssembler.isMessageCompleted(
-                    messageID: packet.messageID,
-                    from: peripheral.identifier
-                ) {
+                if messageAssembler.isDuplicatePacket(packet, from: peripheral.identifier) {
                     print(
                         "[BLECentral] Duplicate message, re-ACK:",
                         packet.messageID
