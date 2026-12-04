@@ -196,6 +196,26 @@ public final class BLEMessageAssembler
         return completedMessages[key] != nil
     }
 
+    /// Receive-path lookup. A valid duplicate renews its bounded history
+    /// entry so a retry spanning the original expiry is not split into
+    /// discarded prefix and incomplete suffix. The public query stays read-only.
+    func isDuplicatePacket(_ packet: BLEMessagePacket, from deviceID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        removeExpiredMessagesLocked()
+
+        guard packet.totalChunks > 0,
+              packet.totalChunks <= maxChunksPerMessage,
+              packet.chunkIndex >= 0,
+              packet.chunkIndex < packet.totalChunks else {
+            return false
+        }
+        let key = MessageKey(deviceID: deviceID, messageID: packet.messageID)
+        guard completedMessages[key] != nil else { return false }
+        completedMessages[key] = nowProvider()
+        return true
+    }
+
     public func removeExpiredMessages()
     {
         lock.lock()
