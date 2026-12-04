@@ -188,8 +188,8 @@ public final class BLECentral: NSObject
         connection.updateState(for: peripheral, to: .disconnecting)
         // Issue the disconnect before terminal notifications can reenter.
         centralManager.cancelPeripheralConnection(peripheral)
-        for messageID in failed {
-            delegate?.centralDidFailToSend(messageID: messageID, to: deviceID, error: disconnectError)
+        sendLedger.deliverFailures(failed) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: disconnectError)
         }
     }
 
@@ -553,18 +553,19 @@ public func debugEnableNotification(for deviceID: UUID) {
         failedMessageIDs.removeValue(forKey: deviceID)
     }
     
-    private func detachPendingMessages(for deviceID: UUID) -> [UUID] {
+    private func detachPendingMessages(for deviceID: UUID) -> [BLESendLedger.Failure] {
         let ids = Array(pendingAcknowledgments[deviceID]?.keys ?? [:].keys)
         cleanupConnection(for: deviceID)
-        return ids.compactMap { sendLedger.finish(wire: $0, peer: deviceID) }
+        return ids.compactMap { sendLedger.prepareFailure(wire: $0, peer: deviceID) }
     }
 
     private func failPendingMessages(for deviceID: UUID,
-                                     error: Error)
+                                     error: Error,
+                                     beforeFailures: () -> Void = {})
     {
         let failed = detachPendingMessages(for: deviceID)
-        for messageID in failed {
-            delegate?.centralDidFailToSend(messageID: messageID, to: deviceID, error: error)
+        sendLedger.deliverFailures(failed, afterStateUpdate: beforeFailures) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: error)
         }
     }
 
@@ -1015,8 +1016,8 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             userInfo: [NSLocalizedDescriptionKey: "BLE connection disconnected before sending completed."]
         )
         connection.updateState(for: peripheral, to: .disconnected)
-        for messageID in failed {
-            delegate?.centralDidFailToSend(messageID: messageID, to: deviceID, error: disconnectError)
+        sendLedger.deliverFailures(failed) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: disconnectError)
         }
 
         // 実際の切断エラーがある場合のみ通知
@@ -1087,22 +1088,15 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         disconnectingDevices.removeAll()
 
         // 全デバイスの接続状態を切断済みに更新
-        let failedMessages = pendingMessages.map { deviceID, ids in
-            (deviceID, ids.compactMap { sendLedger.finish(wire: $0, peer: deviceID) })
+        let failedMessages = pendingMessages.flatMap { deviceID, ids in
+            ids.compactMap { sendLedger.prepareFailure(wire: $0, peer: deviceID) }
         }
-        connection.disconnectAll()
-
-        // 失敗通知
-        for (deviceID, messageIDs) in failedMessages
-        {
-            for messageID in messageIDs
-            {
-                delegate?.centralDidFailToSend(
-                    messageID: messageID,
-                    to: deviceID,
-                    error: error
-                )
-            }
+        sendLedger.deliverFailures(failedMessages, afterStateUpdate: {
+            connection.disconnectAll()
+        }) { failure in
+            delegate?.centralDidFailToSend(
+                messageID: failure.messageID, to: failure.peer, error: error
+            )
         }
     }
 }
@@ -1146,9 +1140,10 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             pendingServiceRediscoveryDevices.insert(deviceID)
         }
 
-        delegate?.centralDidInvalidateService(deviceID: deviceID)
-        for messageID in failed {
-            delegate?.centralDidFailToSend(messageID: messageID, to: deviceID,
+        sendLedger.deliverFailures(failed, afterStateUpdate: {
+            delegate?.centralDidInvalidateService(deviceID: deviceID)
+        }) { failure in
+            delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer,
                                            error: BLESendError.disconnected)
         }
 
@@ -1639,16 +1634,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 error
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: error
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
-
-            disconnectDueToError(from: deviceID)
+            failPendingMessages(for: deviceID, error: error) {
+                // Internal state is detached; publish route removal before failure.
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+                disconnectDueToError(from: deviceID)
+            }
 
             return
         }
@@ -1668,16 +1658,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(
-                for: deviceID,
-                error: notificationError
-            )
-
-            delegate?.centralDidBecomeNotReady(
-                deviceID: deviceID
-            )
-
-            disconnectDueToError(from: deviceID)
+            failPendingMessages(for: deviceID, error: notificationError) {
+                // Internal state is detached; publish route removal before failure.
+                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
+                disconnectDueToError(from: deviceID)
+            }
             return
         }
         

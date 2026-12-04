@@ -621,18 +621,14 @@ private var debugAcknowledgmentEnabled = true
         subscribedCentrals.removeAll()
 
         // 内部状態を初期化した後で失敗通知
-        let failed = pendingMessages.map { centralID, ids in
-            (centralID, ids.compactMap { sendLedger.finish(wire: $0, peer: centralID) })
+        let failed = pendingMessages.flatMap { centralID, ids in
+            ids.compactMap { sendLedger.prepareFailure(wire: $0, peer: centralID) }
         }
-        beforeFailures()
-        for (centralID, messageIDs) in failed {
-            for messageID in messageIDs {
-                delegate?.peripheralDidFailToSend(
-                    messageID: messageID,
-                    to: centralID,
-                    error: BLESendError.disconnected
-                )
-            }
+        sendLedger.deliverFailures(failed, afterStateUpdate: beforeFailures) { failure in
+            delegate?.peripheralDidFailToSend(
+                messageID: failure.messageID, to: failure.peer,
+                error: BLESendError.disconnected
+            )
         }
 
         print("BLE peripheral connections cleaned up")
@@ -741,11 +737,11 @@ private var debugAcknowledgmentEnabled = true
 
 
             for wireID in messageIDs { self.cancelOutgoingAcknowledgmentTimeout(messageID: wireID, for: centralID) }
-            let failed = messageIDs.compactMap { self.sendLedger.finish(wire: $0, peer: centralID) }
-            for messageID in failed {
+            let failed = messageIDs.compactMap { self.sendLedger.prepareFailure(wire: $0, peer: centralID) }
+            self.sendLedger.deliverFailures(failed) { failure in
                 self.delegate?.peripheralDidFailToSend(
-                    messageID: messageID,
-                    to: centralID,
+                    messageID: failure.messageID,
+                    to: failure.peer,
                     error: BLESendError.notificationTimeout
                 )
             }
@@ -1535,13 +1531,14 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         messageAssembler.resetPendingMessages(for: centralID)
         
         // 内部状態の初期化後に失敗通知
-        let failed = pendingMessageIDs.compactMap { sendLedger.finish(wire: $0, peer: centralID) }
+        let failed = pendingMessageIDs.compactMap { sendLedger.prepareFailure(wire: $0, peer: centralID) }
         // Publish route removal before terminal callbacks can reenter.
-        delegate?.peripheralDidUnsubscribe(centralID: centralID)
-        for messageID in failed {
+        sendLedger.deliverFailures(failed, afterStateUpdate: {
+            delegate?.peripheralDidUnsubscribe(centralID: centralID)
+        }) { failure in
             delegate?.peripheralDidFailToSend(
-                messageID: messageID,
-                to: centralID,
+                messageID: failure.messageID,
+                to: failure.peer,
                 error: BLESendError.disconnected
             )
         }

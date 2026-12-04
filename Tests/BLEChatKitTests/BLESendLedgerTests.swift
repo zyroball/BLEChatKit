@@ -162,4 +162,98 @@ final class BLESendLedgerTests: XCTestCase {
             XCTAssertEqual(ledger.reservedBytes, 0)
         }
     }
+
+    // Exercises the production failure-delivery helper; Ready is a simulated
+    // route state. Actual CoreBluetooth callbacks require Apple integration tests.
+    func testFailurePublishesNotReadyBeforeCallbackAndAllowsRetry() async throws {
+        try await MainActor.run {
+            let ledger = BLESendLedger(peerBytes: 10, totalBytes: 10)
+            let peer = UUID(), id = UUID()
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 10)
+            ledger.markFinalSubmitted(wire: id, peer: peer)
+            let failure = try XCTUnwrap(ledger.prepareFailure(wire: id, peer: peer))
+            XCTAssertEqual(ledger.reservedBytes, 0)
+            XCTAssertFalse(ledger.canAcceptACK(wire: id, peer: peer))
+            var ready = true
+            var events: [String] = []
+            ledger.deliverFailures([failure], afterStateUpdate: {
+                ready = false
+                events.append("notReady")
+                do {
+                    try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+                    XCTFail("Reused ID before failure notification")
+                } catch {}
+            }) { ticket in
+                XCTAssertFalse(ready)
+                XCTAssertEqual(ticket.messageID, id)
+                events.append("failed")
+                do {
+                    try ledger.reserve(message: id, wire: id, peer: peer, bytes: 10)
+                } catch { XCTFail("Retry from failure callback: \(error)") }
+            }
+            XCTAssertEqual(events, ["notReady", "failed"])
+            XCTAssertEqual(ledger.reservedBytes, 10)
+            XCTAssertEqual(ledger.finish(wire: id, peer: peer), id)
+        }
+    }
+
+    func testBatchFailureProtectsLaterIDsAndOtherPeersRemainIndependent() async throws {
+        try await MainActor.run {
+            let ledger = BLESendLedger()
+            let peer = UUID(), other = UUID(), first = UUID(), second = UUID()
+            try ledger.reserve(message: first, wire: first, peer: peer, bytes: 3)
+            try ledger.reserve(message: second, wire: second, peer: peer, bytes: 4)
+            let a = try XCTUnwrap(ledger.prepareFailure(wire: first, peer: peer))
+            let b = try XCTUnwrap(ledger.prepareFailure(wire: second, peer: peer))
+            XCTAssertEqual(ledger.reservedBytes, 0)
+            try ledger.reserve(message: second, wire: second, peer: other, bytes: 2)
+            var seen: [UUID] = []
+            ledger.deliverFailures([a, b]) { ticket in
+                seen.append(ticket.messageID)
+                if ticket.messageID == first {
+                    do {
+                        try ledger.reserve(message: second, wire: second, peer: peer, bytes: 1)
+                        XCTFail("Later failure ID was reused")
+                    } catch {}
+                    do {
+                        try ledger.reserve(message: first, wire: first, peer: peer, bytes: 1)
+                    } catch { XCTFail("Current failure should permit retry: \(error)") }
+                }
+            }
+            XCTAssertEqual(seen, [first, second])
+            XCTAssertEqual(ledger.reservedBytes, 3)
+            try ledger.reserve(message: second, wire: second, peer: peer, bytes: 1)
+            XCTAssertEqual(ledger.reservedBytes, 4)
+        }
+    }
+
+    func testStaleFailureTicketCannotReleaseNewGenerationProtection() async throws {
+        try await MainActor.run {
+            let ledger = BLESendLedger()
+            let peer = UUID(), id = UUID()
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+            let old = try XCTUnwrap(ledger.prepareFailure(wire: id, peer: peer))
+            XCTAssertNil(ledger.prepareFailure(wire: id, peer: peer))
+            ledger.deliverFailures([old]) { _ in }
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 2)
+            let next = try XCTUnwrap(ledger.prepareFailure(wire: id, peer: peer))
+            ledger.deliverFailures([old]) { _ in XCTFail("Stale ticket delivered") }
+            XCTAssertThrowsError(try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1))
+            var count = 0
+            ledger.deliverFailures([next, next]) { _ in count += 1 }
+            XCTAssertEqual(count, 1)
+            try ledger.reserve(message: id, wire: id, peer: peer, bytes: 1)
+        }
+    }
+
+    func testEmptyFailureBatchStillPublishesState() async {
+        await MainActor.run {
+            let ledger = BLESendLedger()
+            var updated = false
+            ledger.deliverFailures([], afterStateUpdate: { updated = true }) { _ in
+                XCTFail("Unexpected failure")
+            }
+            XCTAssertTrue(updated)
+        }
+    }
 }
