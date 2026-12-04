@@ -10,8 +10,12 @@ final class BLESendLoopGateTests: XCTestCase {
             var queued = false, resumed = false
             gate.notifyDrained(peer: peer, token: owner, notify: {
                 // Mirrors sendChunked admission in the drained delegate.
-                XCTAssertNoThrow(try ledger.reserve(message: id, wire: id, peer: peer, bytes: 5))
-                queued = true
+                do {
+                    try ledger.reserve(message: id, wire: id, peer: peer, bytes: 5)
+                    queued = true
+                } catch {
+                    XCTFail("Unexpected reservation error: \(error)")
+                }
                 XCTAssertNil(gate.begin(peer: peer))
             }, hasPending: { queued }, resume: {
                 resumed = true
