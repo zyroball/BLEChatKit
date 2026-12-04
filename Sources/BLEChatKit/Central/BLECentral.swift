@@ -456,10 +456,11 @@ public func debugEnableNotification(for deviceID: UUID) {
             throw BLETransportError.invalidMessage
         }
 
+        let callerID = messageID
         let packets = try preparePackets(
             message,
             to: deviceID,
-            messageID: messageID
+            messageID: UUID()
         )
 
         print(
@@ -484,7 +485,7 @@ public func debugEnableNotification(for deviceID: UUID) {
         }
 
         let bytes = outgoingPackets.reduce(0) { $0 + $1.data.count }
-        try sendLedger.reserve(message: messageID, peer: deviceID, bytes: bytes)
+        try sendLedger.reserve(message: callerID, wire: messageID, peer: deviceID, bytes: bytes)
         let pending = PendingAcknowledgment(
             messageID: messageID,
             deviceID: deviceID,
@@ -552,7 +553,7 @@ public func debugEnableNotification(for deviceID: UUID) {
     {
         let ids = Array(pendingAcknowledgments[deviceID]?.keys ?? [:].keys)
         cleanupConnection(for: deviceID)
-        let failed = ids.filter { sendLedger.finish(message: $0, peer: deviceID) }
+        let failed = ids.compactMap { sendLedger.finish(wire: $0, peer: deviceID) }
         for messageID in failed {
             delegate?.centralDidFailToSend(messageID: messageID, to: deviceID, error: error)
         }
@@ -576,6 +577,9 @@ public func debugEnableNotification(for deviceID: UUID) {
         // タイムアウト監視開始
         startWriteTimeout(for: deviceID)
 
+        if packet.isLastChunk && !packet.isControl {
+            sendLedger.markFinalSubmitted(wire: packet.messageID, peer: deviceID)
+        }
         // パケットデータを送信
         peripheral.writeValue(packet.data,
                               for: characteristic,
@@ -716,9 +720,9 @@ public func debugEnableNotification(for deviceID: UUID) {
             failedMessageIDs[deviceID, default: []].insert(messageID)
         }
         // アプリ側へ失敗通知
-        guard sendLedger.finish(message: messageID, peer: deviceID) else { return }
+        guard let callerID = sendLedger.finish(wire: messageID, peer: deviceID) else { return }
         delegate?.centralDidFailToSend(
-            messageID: messageID,
+            messageID: callerID,
             to: deviceID,
             error: error
         )
@@ -755,10 +759,7 @@ public func debugEnableNotification(for deviceID: UUID) {
               messageCharacteristics[deviceID] != nil,
               !disconnectingDevices.contains(deviceID)
         else {
-            print(
-                "[BLECentral] ACK retry deferred (disconnected):",
-                messageID
-            )
+            failPendingAcknowledgment(messageID: messageID, for: deviceID)
             return
         }
 
@@ -1115,7 +1116,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
 
         // 全デバイスの接続状態を切断済みに更新
         let failedMessages = pendingMessages.map { deviceID, ids in
-            (deviceID, ids.filter { sendLedger.finish(message: $0, peer: deviceID) })
+            (deviceID, ids.compactMap { sendLedger.finish(wire: $0, peer: deviceID) })
         }
         connection.disconnectAll()
 
@@ -1163,8 +1164,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             return
         }
 
-        // 古いCharacteristicを削除
+        // Fail outstanding sends when their service is invalidated.
+        let wasDiscovering = discoveringServiceDevices.contains(deviceID)
         messageCharacteristics.removeValue(forKey: deviceID)
+        failPendingMessages(for: deviceID, error: BLESendError.disconnected)
+        guard peripheral.state == .connected, !disconnectingDevices.contains(deviceID) else { return }
+        if wasDiscovering { discoveringServiceDevices.insert(deviceID) }
 
         // 通知購読中の状態を解除
         subscribingNotificationDevices.remove(deviceID)
@@ -1219,7 +1224,8 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
         let deviceID = peripheral.identifier
 
-        guard !disconnectingDevices.contains(deviceID),
+        guard messageCharacteristics[deviceID] === characteristic,
+              !disconnectingDevices.contains(deviceID),
               writingDevices.contains(deviceID),
               let packet = outgoingPacketQueue.peek(for: deviceID)
         else {
@@ -1286,10 +1292,10 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         // メッセージの送信進捗を通知
         if let chunkIndex = packet.chunkIndex,
            let totalChunks = packet.totalChunks,
-           pendingAcknowledgments[deviceID]?[packet.messageID] != nil {
-
+           pendingAcknowledgments[deviceID]?[packet.messageID] != nil,
+           let callerID = sendLedger.callerID(wire: packet.messageID, peer: deviceID) {
             onSendProgress?(
-                packet.messageID,
+                callerID,
                 deviceID,
                 chunkIndex + 1,
                 totalChunks
@@ -1737,6 +1743,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         
         guard error == nil,
               characteristic.uuid == BLEUUID.message,
+              messageCharacteristics[peripheral.identifier] === characteristic,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(peripheral.identifier),
               let data = characteristic.value
         else
         {
@@ -1752,7 +1761,8 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 let deviceID = peripheral.identifier
 
                 guard let pending =
-                    pendingAcknowledgments[deviceID]?[ack.messageID]
+                    pendingAcknowledgments[deviceID]?[ack.messageID],
+                      sendLedger.canAcceptACK(wire: ack.messageID, peer: deviceID)
                 else {
                     print(
                         "[BLECentral] Unknown ACK:",
@@ -1797,9 +1807,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 }
                 
                 // ACK受信をもって送信完了とする
-                guard sendLedger.finish(message: ack.messageID, peer: deviceID) else { return }
+                guard let callerID = sendLedger.finish(wire: ack.messageID, peer: deviceID) else { return }
                 delegate?.centralDidFinishSending(
-                    messageID: ack.messageID,
+                    messageID: callerID,
                     to: deviceID
                 )
 

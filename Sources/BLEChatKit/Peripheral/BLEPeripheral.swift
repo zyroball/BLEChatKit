@@ -285,10 +285,11 @@ private var debugAcknowledgmentEnabled = true
             throw BLETransportError.messageTooLarge
         }
 
+        let callerID = messageID
         let packets = try BLEMessagePacketBuilder.build(
             message: message,
             chunkSize: chunkSize,
-            messageID: messageID
+            messageID: UUID()
         )
         
         guard let messageID = packets.first?.messageID else {
@@ -333,7 +334,7 @@ private var debugAcknowledgmentEnabled = true
             throw BLETransportError.messageTooLarge
         }
 
-        try sendLedger.reserve(message: messageID, peer: centralID, bytes: additionalSize)
+        try sendLedger.reserve(message: callerID, wire: messageID, peer: centralID, bytes: additionalSize)
 
         // ACK未着時の再送用パケットを保存
         outgoingRetryPackets[centralID,
@@ -436,26 +437,26 @@ private var debugAcknowledgmentEnabled = true
 
             notificationQueues[centralID]?.removeFirst()
             didSendPacket = true
+            let isFinal = item.kind == .message && item.chunkIndex != nil && item.totalChunks != nil && item.chunkIndex == (item.totalChunks ?? 0) - 1
+            if isFinal { sendLedger.markFinalSubmitted(wire: item.messageID, peer: centralID) }
             
             // メッセージの送信進捗を通知
             if item.kind == .message,
                let chunkIndex = item.chunkIndex,
                let totalChunks = item.totalChunks,
                pendingOutgoingAcknowledgments[centralID]?
-                   .contains(item.messageID) == true {
-
+                   .contains(item.messageID) == true,
+                let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
                 onSendProgress?(
-                    item.messageID,
+                    callerID,
                     centralID,
                     chunkIndex + 1,
                     totalChunks
                 )
             }
 
-            let nextMessageID = notificationQueues[centralID]?.first?.messageID
-
-            if nextMessageID != item.messageID,
-               item.kind == .message {
+            guard messageCharacteristic === characteristic, subscribedCentrals[centralID] === central else { return }
+            if isFinal, let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
 
                 print(
                     "[BLEPeripheral] Message enqueue completed:",
@@ -468,7 +469,7 @@ private var debugAcknowledgmentEnabled = true
                 )
 
                 delegate?.peripheralDidFinishEnqueuing(
-                    messageID: item.messageID,
+                    messageID: callerID,
                     to: centralID
                 )
             }
@@ -607,7 +608,7 @@ private var debugAcknowledgmentEnabled = true
 
         // 内部状態を初期化した後で失敗通知
         let failed = pendingMessages.map { centralID, ids in
-            (centralID, ids.filter { sendLedger.finish(message: $0, peer: centralID) })
+            (centralID, ids.compactMap { sendLedger.finish(wire: $0, peer: centralID) })
         }
         for (centralID, messageIDs) in failed {
             for messageID in messageIDs {
@@ -625,7 +626,7 @@ private var debugAcknowledgmentEnabled = true
     private func notificationQueueSize(for centralID: UUID) -> Int
     {
         notificationQueues[centralID]?.reduce(0) {
-            $0 + $1.data.count
+            $0 + ($1.kind == .message ? $1.data.count : 0)
         } ?? 0
     }
     
@@ -724,9 +725,9 @@ private var debugAcknowledgmentEnabled = true
             }
 
 
-            let failed = messageIDs.filter { self.sendLedger.finish(message: $0, peer: centralID) }
+            for wireID in messageIDs { self.cancelOutgoingAcknowledgmentTimeout(messageID: wireID, for: centralID) }
+            let failed = messageIDs.compactMap { self.sendLedger.finish(wire: $0, peer: centralID) }
             for messageID in failed {
-                self.cancelOutgoingAcknowledgmentTimeout(messageID: messageID, for: centralID)
                 self.delegate?.peripheralDidFailToSend(
                     messageID: messageID,
                     to: centralID,
@@ -839,14 +840,7 @@ guard debugAcknowledgmentEnabled else {
             throw BLETransportError.messageTooLarge
         }
 
-        let currentSize = notificationQueueSize(for: centralID)
-
-        guard data.count <= maxNotificationQueueBytes,
-              currentSize <= maxNotificationQueueBytes - data.count
-        else {
-            throw BLETransportError.messageTooLarge
-        }
-
+        // ACK budget is independent of the data queue budget.
         let controls = (notificationQueues[centralID] ?? []).filter { $0.kind == .acknowledgment }
         if controls.contains(where: { $0.messageID == messageID }) { return }
         guard controls.count < 128,
@@ -984,9 +978,9 @@ guard debugAcknowledgmentEnabled else {
                 }
 
                 // ACKタイムアウトによる送信失敗を通知
-                if self.sendLedger.finish(message: messageID, peer: centralID) {
+                if let callerID = self.sendLedger.finish(wire: messageID, peer: centralID) {
                     self.delegate?.peripheralDidFailToSend(
-                        messageID: messageID, to: centralID, error: BLESendError.acknowledgmentTimeout
+                        messageID: callerID, to: centralID, error: BLESendError.acknowledgmentTimeout
                     )
                 }
             }
@@ -1146,6 +1140,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         {
             
             guard request.characteristic.uuid == BLEUUID.message,
+                  request.characteristic === messageCharacteristic,
                   request.offset == 0,
                   let data = request.value
             else {
@@ -1168,6 +1163,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
 
                     // 送信待ちのmessageIDと照合
                     if var pending = pendingOutgoingAcknowledgments[centralID],
+                       sendLedger.canAcceptACK(wire: ack.messageID, peer: centralID),
                        pending.remove(ack.messageID) != nil {
 
                         // ACK待機状態を更新
@@ -1226,9 +1222,9 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                             notificationQueues.removeValue(forKey: centralID)
                             cancelNotificationTimeout(for: centralID)
                         }
-                        if sendLedger.finish(message: ack.messageID, peer: centralID) {
+                        if let callerID = sendLedger.finish(wire: ack.messageID, peer: centralID) {
                             delegate?.peripheralDidReceiveAcknowledgment(
-                                messageID: ack.messageID, from: centralID
+                                messageID: callerID, from: centralID
                             )
                         }
                     } else {
@@ -1429,7 +1425,8 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   central: CBCentral,
                                   didSubscribeTo characteristic: CBCharacteristic)
     {
-        guard characteristic.uuid == BLEUUID.message
+        guard characteristic.uuid == BLEUUID.message,
+              characteristic === messageCharacteristic
         else
         {
             return
@@ -1451,7 +1448,8 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   central: CBCentral,
                                   didUnsubscribeFrom characteristic: CBCharacteristic)
     {
-        guard characteristic.uuid == BLEUUID.message
+        guard characteristic.uuid == BLEUUID.message,
+              characteristic === messageCharacteristic
         else
         {
             return
@@ -1511,7 +1509,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         messageAssembler.resetPendingMessages(for: centralID)
         
         // 内部状態の初期化後に失敗通知
-        let failed = pendingMessageIDs.filter { sendLedger.finish(message: $0, peer: centralID) }
+        let failed = pendingMessageIDs.compactMap { sendLedger.finish(wire: $0, peer: centralID) }
         for messageID in failed {
             delegate?.peripheralDidFailToSend(
                 messageID: messageID,
