@@ -876,25 +876,17 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                advertisementData: [String: Any],
                                rssi RSSI: NSNumber)
     {
-        discoveredPeripherals[peripheral.identifier] = peripheral
+        let deviceID = peripheral.identifier
+        // CoreBluetooth may deliver repeated discoveries even with duplicates
+        // disabled. Avoid redundant cache writes and unconditional payload logs.
+        if discoveredPeripherals[deviceID] !== peripheral {
+            discoveredPeripherals[deviceID] = peripheral
+        }
 
         let advertisedName =
             advertisementData[CBAdvertisementDataLocalNameKey] as? String
-
-        print(
-            "[BLECentral Discovery] Advertisement data:",
-            advertisementData
-        )
-
-        print(
-            "[BLECentral Discovery] Advertised name:",
-            advertisedName ?? "nil"
-        )
-
-        print(
-            "[BLECentral Discovery] Peripheral name:",
-            peripheral.name ?? "nil"
-        )
+        // Preserve every delegate event, including RSSI and reconnect triggers.
+        // Event coalescing requires a separate compatibility/performance decision.
 
         let device = BLEDevice(
             id: peripheral.identifier,
