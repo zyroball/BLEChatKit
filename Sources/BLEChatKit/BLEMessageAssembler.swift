@@ -19,6 +19,8 @@ public final class BLEMessageAssembler
         var lastReceivedAt: Date
 
         var chunks: [Int: Data] = [:]
+
+        var byteCount = 0
     }
     // 1メッセージの最大サイズ：1MB
     private let maxMessageSize = 1_048_576
@@ -42,6 +44,7 @@ public final class BLEMessageAssembler
     }
 
     private var buffers: [MessageKey: MessageBuffer] = [:]
+    private var totalBufferedBytes = 0
     private let completedHistory: BLECompletedMessageHistory
     private let lock = NSLock()
     
@@ -51,7 +54,7 @@ public final class BLEMessageAssembler
         lock.lock()
         defer { lock.unlock() }
 
-        return currentBufferSize()
+        return totalBufferedBytes
     }
 
     internal var pendingMessageCount: Int
@@ -96,7 +99,7 @@ public final class BLEMessageAssembler
         
         
         if completedHistory.contains(peer: deviceID, messageID: packet.messageID, now: nowProvider()) {
-            buffers.removeValue(forKey: key)
+            removeBuffer(for: key)
             return nil
         }
 
@@ -127,33 +130,28 @@ public final class BLEMessageAssembler
             return nil
         }
 
-        let currentMessageSize = buffer.chunks.values.reduce(0) {
-            $0 + $1.count
-        }
-
-        let newMessageSize =
-            currentMessageSize + packet.payload.count
-
-        let newTotalSize =
-            currentBufferSize() + packet.payload.count
+        let newMessageSize = buffer.byteCount + packet.payload.count
+        let newTotalSize = totalBufferedBytes + packet.payload.count
 
         // 1メッセージの上限を確認
         guard newMessageSize <= maxMessageSize
         else
         {
-            buffers.removeValue(forKey: key)
+            removeBuffer(for: key)
             return nil
         }
 
         guard newTotalSize <= maxTotalBufferSize
         else
         {
-            buffers.removeValue(forKey: key)
+            removeBuffer(for: key)
             return nil
         }
 
         // サイズに問題がなければ保存
         buffer.chunks[packet.chunkIndex] = packet.payload
+        buffer.byteCount = newMessageSize
+        totalBufferedBytes = newTotalSize
         buffer.lastReceivedAt = nowProvider()
         buffers[key] = buffer
 
@@ -175,7 +173,7 @@ public final class BLEMessageAssembler
 
             result.append(chunk)
         }
-        buffers.removeValue(forKey: key)
+        removeBuffer(for: key)
 
         return result
     }
@@ -211,7 +209,7 @@ public final class BLEMessageAssembler
         let key = MessageKey(deviceID: deviceID, messageID: packet.messageID)
         guard completedHistory.contains(peer: deviceID, messageID: packet.messageID,
                                         now: nowProvider(), renew: true) else { return false }
-        buffers.removeValue(forKey: key)
+        removeBuffer(for: key)
         return true
     }
 
@@ -229,8 +227,11 @@ public final class BLEMessageAssembler
         let now = nowProvider()
 
         // 未完成メッセージの期限切れ処理
-        buffers = buffers.filter { _, buffer in
-            now.timeIntervalSince(buffer.lastReceivedAt) < timeout
+        let expiredKeys = buffers.compactMap { key, buffer in
+            now.timeIntervalSince(buffer.lastReceivedAt) >= timeout ? key : nil
+        }
+        for key in expiredKeys {
+            removeBuffer(for: key)
         }
 
     }
@@ -243,6 +244,7 @@ public final class BLEMessageAssembler
             lock.unlock()
         }
         buffers.removeAll()
+        totalBufferedBytes = 0
         completedHistory.reset()
     }
     
@@ -254,21 +256,16 @@ public final class BLEMessageAssembler
         {
             lock.unlock()
         }
-        buffers = buffers.filter { key, _ in
-            key.deviceID != deviceID
+        let keys = buffers.keys.filter { $0.deviceID == deviceID }
+        for key in keys {
+            removeBuffer(for: key)
         }
         completedHistory.reset(peer: deviceID)
     }
     
-    private func currentBufferSize() -> Int
-    {
-        buffers.values.reduce(0)
-        {
-            total, buffer in
-            total + buffer.chunks.values.reduce(0)
-            {
-                $0 + $1.count
-            }
+    private func removeBuffer(for key: MessageKey) {
+        if let buffer = buffers.removeValue(forKey: key) {
+            totalBufferedBytes -= buffer.byteCount
         }
     }
 
@@ -293,8 +290,9 @@ public final class BLEMessageAssembler
         }
 
         // 未完成の受信バッファだけ削除
-        buffers = buffers.filter { key, _ in
-            key.deviceID != deviceID
+        let keys = buffers.keys.filter { $0.deviceID == deviceID }
+        for key in keys {
+            removeBuffer(for: key)
         }
 
         // 完成済みMessage IDは保持する
@@ -309,6 +307,7 @@ public final class BLEMessageAssembler
 
         // 未完成メッセージだけを破棄
         buffers.removeAll()
+        totalBufferedBytes = 0
 
         // 完成済みMessage IDは保持
     }
