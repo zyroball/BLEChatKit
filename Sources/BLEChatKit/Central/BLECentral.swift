@@ -1188,6 +1188,13 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         peripheral.discoverServices([BLEUUID.service])
     }
     
+    // The ledger is shared with the Peripheral route. An active reservation
+    // there must not make a terminal Central ATT write eligible for retry.
+    func isTerminalMessageWrite(_ packet: BLEOutgoingPacketQueue.OutgoingPacket, for deviceID: UUID) -> Bool {
+        !packet.isControl && (pendingAcknowledgments[deviceID]?[packet.messageID] == nil ||
+            sendLedger.callerID(wire: packet.messageID, peer: deviceID) == nil)
+    }
+
     public func peripheral(_ peripheral: CBPeripheral,
                            didWriteValueFor characteristic: CBCharacteristic,
                            error: Error?)
@@ -1213,7 +1220,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         cancelWriteTimeout(for: deviceID)
 
         // A terminal logical send can still own this physical write. Do not retry it.
-        if !packet.isControl, sendLedger.callerID(wire: packet.messageID, peer: deviceID) == nil {
+        if isTerminalMessageWrite(packet, for: deviceID) {
             outgoingPacketQueue.dequeue(for: deviceID)
             writingDevices.remove(deviceID)
             retryCounts.removeValue(forKey: deviceID)

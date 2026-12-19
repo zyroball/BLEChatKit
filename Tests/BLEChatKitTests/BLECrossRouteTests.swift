@@ -216,4 +216,42 @@ final class BLECrossRouteTests: XCTestCase {
             manager.onSendCompleted = nil
         }
     }
+
+    func testLateCentralWriteCannotRetryAfterIDIsReservedOnPeripheral() async throws {
+        try await MainActor.run {
+            let central = BLECentral(offlineForTesting: true)
+            let peripheral = BLEPeripheral(offlineForTesting: true)
+            let manager = BLEChatManager(central: central, peripheral: peripheral)
+            let peer = UUID(), id = UUID()
+            let packets = try BLEMessagePacketBuilder.build(message: "same content", chunkSize: 32, messageID: id)
+            let oldWrite = try BLEOutgoingPacketQueue.OutgoingPacket(messageID: id,
+                data: packets[0].encode(), isLastChunk: true)
+            let control = BLEOutgoingPacketQueue.OutgoingPacket(messageID: id,
+                data: BLEAcknowledgmentPacket(messageID: id).encode(), isLastChunk: false, isControl: true)
+            manager.start()
+            manager.centralDidBecomeReady(deviceID: peer)
+            manager.peripheralDidSubscribe(centralID: peer)
+            try central.enqueueMessagePackets(packets, callerID: id, to: peer)
+            XCTAssertFalse(central.isTerminalMessageWrite(oldWrite, for: peer))
+            var completions = 0
+            manager.onSendCompleted = { _, _ in completions += 1 }
+            central.sendLedger.markFinalSubmitted(wire: id, peer: peer)
+            central.handleAcknowledgment(messageID: id, from: peer)
+            XCTAssertEqual(completions, 1)
+
+            // The old Central ATT response can arrive after the caller begins
+            // an identical-ID retry through the other ready route.
+            try peripheral.enqueueMessagePackets(packets, callerID: id, to: peer, maximumLength: 128)
+            XCTAssertNotNil(central.sendLedger.callerID(wire: id, peer: peer))
+            XCTAssertTrue(central.isTerminalMessageWrite(oldWrite, for: peer))
+            XCTAssertFalse(central.isTerminalMessageWrite(control, for: peer))
+            central.sendLedger.markFinalSubmitted(wire: id, peer: peer)
+            central.handleAcknowledgment(messageID: id, from: peer)
+            XCTAssertEqual(completions, 1)
+            peripheral.handleAcknowledgment(messageID: id, from: peer)
+            XCTAssertEqual(completions, 2)
+            XCTAssertEqual(central.sendLedger.reservedBytes, 0)
+        }
+    }
+
 }
