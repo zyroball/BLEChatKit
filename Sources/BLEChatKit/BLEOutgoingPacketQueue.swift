@@ -13,6 +13,7 @@ final class BLEOutgoingPacketQueue {
         let messageID: UUID
         let data: Data
         let isLastChunk: Bool
+        let isControl: Bool
         let chunkIndex: Int?
         let totalChunks: Int?
 
@@ -21,13 +22,15 @@ final class BLEOutgoingPacketQueue {
             data: Data,
             isLastChunk: Bool,
             chunkIndex: Int? = nil,
-            totalChunks: Int? = nil
+            totalChunks: Int? = nil,
+            isControl: Bool = false
         ) {
             self.messageID = messageID
             self.data = data
             self.isLastChunk = isLastChunk
             self.chunkIndex = chunkIndex
             self.totalChunks = totalChunks
+            self.isControl = isControl
         }
     }
 
@@ -37,6 +40,12 @@ final class BLEOutgoingPacketQueue {
         Array(queues.keys)
     }
     
+    func canEnqueueControl(messageID: UUID, for deviceID: UUID) -> Bool {
+        let local = (queues[deviceID] ?? []).filter { $0.isControl }
+        guard local.count < 128, !local.contains(where: { $0.messageID == messageID }) else { return false }
+        return queues.values.reduce(0) { $0 + $1.filter { $0.isControl }.count } < 512
+    }
+
     // MARK: - パケット追加
 
     func enqueue(
@@ -101,7 +110,7 @@ final class BLEOutgoingPacketQueue {
         var seenIDs: Set<UUID> = []
 
         for packet in packets {
-            if seenIDs.insert(packet.messageID).inserted {
+            if !packet.isControl, seenIDs.insert(packet.messageID).inserted {
                 messageIDs.append(packet.messageID)
             }
         }
@@ -115,7 +124,7 @@ final class BLEOutgoingPacketQueue {
     {
 
         return queues[deviceID]?.contains {
-            $0.messageID == messageID
+            !$0.isControl && $0.messageID == messageID
         } ?? false
     }
     
@@ -133,7 +142,7 @@ final class BLEOutgoingPacketQueue {
 
         if preservingFirstPacket,
            let firstPacket = queue.first,
-           firstPacket.messageID == messageID {
+           !firstPacket.isControl, firstPacket.messageID == messageID {
 
             preservedPacket = firstPacket
 
@@ -142,7 +151,7 @@ final class BLEOutgoingPacketQueue {
             preservedPacket = nil
         }
         var remainingPackets = queue.filter {
-            $0.messageID != messageID
+            $0.isControl || $0.messageID != messageID
         }
 
         if let preservedPacket {
