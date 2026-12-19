@@ -222,7 +222,10 @@ public final class BLECentral: NSObject
     public func send(_ message: String,
                      to deviceID: UUID) throws
     {
-        guard let peripheral = discoveredPeripherals[deviceID],peripheral.state == .connected, let characteristic = messageCharacteristics[deviceID]
+        guard let peripheral = discoveredPeripherals[deviceID],
+              peripheral.state == .connected,
+              messageCharacteristics[deviceID] != nil,
+              !disconnectingDevices.contains(deviceID)
         else
         {
             throw BLETransportError.invalidMessage
@@ -236,11 +239,21 @@ public final class BLECentral: NSObject
             throw BLETransportError.messageTooLarge
         }
 
-        peripheral.writeValue(data,
-                              for: characteristic,
-                              type: .withResponse)
+        try enqueueDirectWrite(data, to: deviceID)
+        sendNextPacket(to: deviceID)
     }
-    
+
+    // Direct sends retain their original UTF-8 wire format and do not wait
+    // for a BLEChatKit ACK. They share the ATT writer and its capacity limit.
+    func enqueueDirectWrite(_ data: Data, to deviceID: UUID) throws {
+        let id = UUID()
+        try sendLedger.reserve(message: id, wire: id, peer: deviceID, bytes: data.count)
+        let packet = BLEOutgoingPacketQueue.OutgoingPacket(
+            messageID: id, data: data, isLastChunk: false, isDirectWrite: true
+        )
+        outgoingPacketQueue.enqueue([packet], for: deviceID)
+    }
+
     private func cancelAcknowledgmentTimeout(
         messageID: UUID,
         for deviceID: UUID
@@ -542,7 +555,11 @@ public func debugEnableNotification(for deviceID: UUID) {
         // 書き込みタイムアウトを解除
         cancelWriteTimeout(for: deviceID)
 
-        // 未送信パケットを破棄
+        // Direct writes have no logical ACK callback. Release their capacity
+        // before discarding the physical queue.
+        for id in outgoingPacketQueue.directWriteIDs(for: deviceID) {
+            _ = sendLedger.finish(wire: id, peer: deviceID)
+        }
         outgoingPacketQueue.clear(for: deviceID)
 
         // 送信中フラグを解除
@@ -1191,8 +1208,24 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
     // The ledger is shared with the Peripheral route. An active reservation
     // there must not make a terminal Central ATT write eligible for retry.
     func isTerminalMessageWrite(_ packet: BLEOutgoingPacketQueue.OutgoingPacket, for deviceID: UUID) -> Bool {
-        !packet.isControl && (pendingAcknowledgments[deviceID]?[packet.messageID] == nil ||
+        !packet.isControl && !packet.isDirectWrite && (pendingAcknowledgments[deviceID]?[packet.messageID] == nil ||
             sendLedger.callerID(wire: packet.messageID, peer: deviceID) == nil)
+    }
+
+    // Direct writes have no caller message ID and must never generate a
+    // logical send callback or retry a potentially already delivered raw payload.
+    func completeDirectWrite(for deviceID: UUID, error: Error?) -> Bool {
+        guard let packet = outgoingPacketQueue.peek(for: deviceID), packet.isDirectWrite else {
+            return false
+        }
+        outgoingPacketQueue.dequeue(for: deviceID)
+        _ = sendLedger.finish(wire: packet.messageID, peer: deviceID)
+        writingDevices.remove(deviceID)
+        retryCounts.removeValue(forKey: deviceID)
+        if let error {
+            print("[BLECentral] Direct write failed:", deviceID, error)
+        }
+        return true
     }
 
     public func peripheral(_ peripheral: CBPeripheral,
@@ -1218,6 +1251,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
         // 書き込み応答を受信したのでタイマー解除
         cancelWriteTimeout(for: deviceID)
+
+        if completeDirectWrite(for: deviceID, error: error) {
+            sendNextPacket(to: deviceID)
+            return
+        }
 
         // A terminal logical send can still own this physical write. Do not retry it.
         if isTerminalMessageWrite(packet, for: deviceID) {

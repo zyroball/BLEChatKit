@@ -14,6 +14,7 @@ final class BLEOutgoingPacketQueue {
         let data: Data
         let isLastChunk: Bool
         let isControl: Bool
+        let isDirectWrite: Bool
         let chunkIndex: Int?
         let totalChunks: Int?
 
@@ -23,7 +24,8 @@ final class BLEOutgoingPacketQueue {
             isLastChunk: Bool,
             chunkIndex: Int? = nil,
             totalChunks: Int? = nil,
-            isControl: Bool = false
+            isControl: Bool = false,
+            isDirectWrite: Bool = false
         ) {
             self.messageID = messageID
             self.data = data
@@ -31,6 +33,7 @@ final class BLEOutgoingPacketQueue {
             self.chunkIndex = chunkIndex
             self.totalChunks = totalChunks
             self.isControl = isControl
+            self.isDirectWrite = isDirectWrite
         }
     }
 
@@ -128,7 +131,7 @@ final class BLEOutgoingPacketQueue {
         var seenIDs: Set<UUID> = []
 
         for packet in packets {
-            if !packet.isControl, seenIDs.insert(packet.messageID).inserted {
+            if !packet.isControl, !packet.isDirectWrite, seenIDs.insert(packet.messageID).inserted {
                 messageIDs.append(packet.messageID)
             }
         }
@@ -136,6 +139,10 @@ final class BLEOutgoingPacketQueue {
         return messageIDs
     }
     
+    func directWriteIDs(for deviceID: UUID) -> [UUID] {
+        (queues[deviceID] ?? []).filter { $0.isDirectWrite }.map { $0.messageID }
+    }
+
     // MARK: - メッセージの送信待ち確認
     func contains(messageID: UUID,
                   for deviceID: UUID) -> Bool
@@ -160,7 +167,7 @@ final class BLEOutgoingPacketQueue {
 
         if preservingFirstPacket,
            let firstPacket = queue.first,
-           !firstPacket.isControl, firstPacket.messageID == messageID {
+           !firstPacket.isControl, !firstPacket.isDirectWrite, firstPacket.messageID == messageID {
 
             preservedPacket = firstPacket
 
@@ -169,7 +176,7 @@ final class BLEOutgoingPacketQueue {
             preservedPacket = nil
         }
         var remainingPackets = queue.filter {
-            $0.isControl || $0.messageID != messageID
+            $0.isControl || $0.isDirectWrite || $0.messageID != messageID
         }
 
         if let preservedPacket {

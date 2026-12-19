@@ -254,4 +254,43 @@ final class BLECrossRouteTests: XCTestCase {
         }
     }
 
+    func testDirectWriteSharesQueueAndReleasesCapacityWithoutLogicalCallbacks() async throws {
+        try await MainActor.run {
+            let central = BLECentral(offlineForTesting: true)
+            let peripheral = BLEPeripheral(offlineForTesting: true)
+            let manager = BLEChatManager(central: central, peripheral: peripheral)
+            let peer = UUID(), id = UUID()
+            var completed: [UUID] = []
+            var failed: [UUID] = []
+            manager.onSendCompleted = { messageID, _ in completed.append(messageID) }
+            manager.onSendFailed = { messageID, _, _ in
+                if let messageID { failed.append(messageID) }
+            }
+
+            let raw = try BLETransport.encode("direct message")
+            try central.enqueueDirectWrite(raw, to: peer)
+            let packets = try BLEMessagePacketBuilder.build(message: "chunked", chunkSize: 2, messageID: id)
+            try central.enqueueMessagePackets(packets, callerID: id, to: peer)
+            try central.enqueueDirectWrite(raw, to: peer)
+            let reserved = central.sendLedger.reservedBytes
+            XCTAssertTrue(central.completeDirectWrite(for: peer, error: nil))
+            XCTAssertEqual(central.sendLedger.reservedBytes, reserved - raw.count)
+            XCTAssertFalse(central.completeDirectWrite(for: peer, error: nil))
+            XCTAssertTrue(completed.isEmpty)
+
+            central.sendLedger.markFinalSubmitted(wire: id, peer: peer)
+            central.handleAcknowledgment(messageID: id, from: peer)
+            XCTAssertEqual(completed, [id])
+            XCTAssertEqual(central.sendLedger.reservedBytes, raw.count)
+            XCTAssertTrue(central.completeDirectWrite(for: peer, error: BLETransportError.invalidMessage))
+            XCTAssertEqual(central.sendLedger.reservedBytes, 0)
+            XCTAssertTrue(failed.isEmpty)
+
+            try central.enqueueDirectWrite(raw, to: peer)
+            XCTAssertFalse(central.handleNotificationState(for: peer, isNotifying: false, error: nil))
+            XCTAssertEqual(central.sendLedger.reservedBytes, 0)
+            XCTAssertTrue(failed.isEmpty)
+        }
+    }
+
 }
