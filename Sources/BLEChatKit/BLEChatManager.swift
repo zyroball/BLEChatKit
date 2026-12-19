@@ -36,6 +36,17 @@ public final class BLEChatManager
         readyCentralDeviceIDs.union(peripheralCentralIDs)
     }
     
+    /// Reports fresh RSSI observations while signal observation is enabled.
+    public var onSignalObserved: ((BLEDevice) -> Void)? {
+        get { central.onSignalObserved }
+        set { central.onSignalObserved = newValue }
+    }
+
+    /// Enables repeated advertisement observations without changing active connections.
+    public func setSignalObservationEnabled(_ enabled: Bool) {
+        central.setSignalObservationEnabled(enabled)
+    }
+
     public var isScanning: Bool {
         central.isScanning
     }

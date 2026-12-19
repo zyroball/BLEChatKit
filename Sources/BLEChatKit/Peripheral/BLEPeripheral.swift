@@ -90,6 +90,34 @@ private var debugAcknowledgmentEnabled = true
     private var advertisementLocalName: String?
     private var isAdvertisingStartPending = false
     private var advertisingLocalNameAtStart: String?
+    private var advertisingRetryTask: Task<Void, Never>?
+    private var remainingAdvertisingRetries = 3
+
+    private func resetAdvertisingRetry() {
+        advertisingRetryTask?.cancel()
+        advertisingRetryTask = nil
+        remainingAdvertisingRetries = 3
+    }
+
+    private func retryAdvertisingIfNeeded() {
+        guard advertisingRequested,
+              peripheralManager.state == .poweredOn,
+              advertisingRetryTask == nil,
+              remainingAdvertisingRetries > 0 else { return }
+        remainingAdvertisingRetries -= 1
+        advertisingRetryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.advertisingRetryTask = nil
+            guard self.advertisingRequested else { return }
+            self.startAdvertising()
+        }
+    }
+
     
     public func setAdvertisementLocalName(_ name: String?) {
 
@@ -154,6 +182,7 @@ private var debugAcknowledgmentEnabled = true
     public func stopAdvertising()
     {
         advertisingRequested = false
+        resetAdvertisingRetry()
 
         guard !isAdvertisingStartPending else {
             return
@@ -174,6 +203,9 @@ private var debugAcknowledgmentEnabled = true
         }
 
         serviceRegistrationInProgress = true
+
+        // The manager owns one service. Clear any registration retained across a radio restart.
+        peripheralManager.removeAllServices()
 
         let characteristic = CBMutableCharacteristic(
             type: BLEUUID.message,
@@ -1115,6 +1147,7 @@ guard debugAcknowledgmentEnabled else {
 
         // Advertisingの自動再開を抑制
         advertisingRequested = false
+        resetAdvertisingRetry()
         
         // サービス登録中に停止したことを記録
         cancelledServiceRegistrationPending =
@@ -1206,8 +1239,10 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         }
         else
         {
+            resetAdvertisingRetry()
             serviceReady = false
             serviceRegistrationInProgress = false
+            cancelledServiceRegistrationPending = false
             messageCharacteristic = nil
             isAdvertisingStartPending = false
             advertisingLocalNameAtStart = nil
@@ -1415,6 +1450,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             delegate?.peripheralDidFailToAdvertise(
                 error: error
             )
+            retryAdvertisingIfNeeded()
             return
         }
 
@@ -1447,6 +1483,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             delegate?.peripheralDidFailToAdvertise(
                 error: error
             )
+            retryAdvertisingIfNeeded()
             return
         }
 
@@ -1456,6 +1493,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             return
         }
 
+        resetAdvertisingRetry()
         delegate?.peripheralDidStartAdvertising()
     }
     

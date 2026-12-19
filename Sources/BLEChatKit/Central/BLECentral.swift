@@ -115,6 +115,20 @@ public final class BLECentral: NSObject
         }
     }
 
+    var onSignalObserved: ((BLEDevice) -> Void)?
+    private var observesSignalStrength = false
+    private var recentAdvertisements: [UUID: (data: NSDictionary, time: TimeInterval)] = [:]
+
+    func setSignalObservationEnabled(_ enabled: Bool) {
+        guard observesSignalStrength != enabled else { return }
+        observesSignalStrength = enabled
+        recentAdvertisements.removeAll()
+        if centralManager.isScanning {
+            stopScan()
+            startScan()
+        }
+    }
+
     public func startScan()
     {
         guard centralManager.state == .poweredOn,
@@ -126,13 +140,14 @@ public final class BLECentral: NSObject
         centralManager.scanForPeripherals(
             withServices: [BLEUUID.service],
             options: [
-                CBCentralManagerScanOptionAllowDuplicatesKey: false
+                CBCentralManagerScanOptionAllowDuplicatesKey: observesSignalStrength
             ]
         )
     }
 
     public func stopScan()
     {
+        recentAdvertisements.removeAll()
         centralManager.stopScan()
     }
     
@@ -883,28 +898,27 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         let advertisedName =
             advertisementData[CBAdvertisementDataLocalNameKey] as? String
 
-        print(
-            "[BLECentral Discovery] Advertisement data:",
-            advertisementData
-        )
-
-        print(
-            "[BLECentral Discovery] Advertised name:",
-            advertisedName ?? "nil"
-        )
-
-        print(
-            "[BLECentral Discovery] Peripheral name:",
-            peripheral.name ?? "nil"
-        )
-
         let device = BLEDevice(
             id: peripheral.identifier,
             name: advertisedName ?? peripheral.name,
             rssi: RSSI.intValue
         )
 
+        if observesSignalStrength {
+            let now = ProcessInfo.processInfo.systemUptime
+            let previous = recentAdvertisements[device.id]
+            let advertisement = advertisementData as NSDictionary
+            recentAdvertisements[device.id] = (advertisement, now)
+            if let previous, now - previous.time <= 10, previous.data == advertisement {
+                onSignalObserved?(device)
+                return
+            }
+        }
+
         delegate?.centralDidDiscover(device)
+        if observesSignalStrength {
+            onSignalObserved?(device)
+        }
     }
 
     public func centralManager(_ central: CBCentralManager,
