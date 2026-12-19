@@ -126,4 +126,25 @@ final class BLEOutgoingPacketQueueTests: XCTestCase {
 
         XCTAssertEqual(queue.count(for: deviceID), 0)
     }
+    func testControlPriorityPreservesInFlightWriteAndDataFairness() {
+        let queue = BLEOutgoingPacketQueue()
+        let peer = UUID()
+        let data = (1...3).map { value in
+            BLEOutgoingPacketQueue.OutgoingPacket(messageID: UUID(), data: Data([UInt8(value)]), isLastChunk: true)
+        }
+        let controls = (11...15).map { value in
+            BLEOutgoingPacketQueue.OutgoingPacket(messageID: UUID(), data: Data([UInt8(value)]), isLastChunk: false, isControl: true)
+        }
+        queue.enqueue(data, for: peer)
+        XCTAssertEqual(queue.selectNext(for: peer)?.messageID, data[0].messageID)
+        queue.enqueue(controls, for: peer)
+        XCTAssertEqual(queue.peek(for: peer)?.messageID, data[0].messageID)
+        XCTAssertEqual(queue.dequeue(for: peer)?.messageID, data[0].messageID)
+        let expected = [controls[0], controls[1], controls[2], controls[3], data[1], controls[4], data[2]]
+        for packet in expected {
+            XCTAssertEqual(queue.selectNext(for: peer)?.messageID, packet.messageID)
+            XCTAssertEqual(queue.dequeue(for: peer)?.messageID, packet.messageID)
+        }
+        XCTAssertNil(queue.selectNext(for: peer))
+    }
 }

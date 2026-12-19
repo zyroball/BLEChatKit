@@ -35,6 +35,7 @@ final class BLEOutgoingPacketQueue {
     }
 
     private var queues: [UUID: [OutgoingPacket]] = [:]
+    private var controlScheduler = BLEControlPacketScheduler()
     // 送信待ちパケットが存在する全デバイスID
     var allDeviceIDs: [UUID] {
         Array(queues.keys)
@@ -52,9 +53,8 @@ final class BLEOutgoingPacketQueue {
         _ packets: [OutgoingPacket],
         for deviceID: UUID
     ) {
-        queues[deviceID, default: []].append(
-            contentsOf: packets
-        )
+        queues[deviceID, default: []].append(contentsOf: packets)
+        controlScheduler.didEnqueue(controls: packets.filter { $0.isControl }.count, for: deviceID)
     }
     
     // MARK: - 先頭パケット取得
@@ -64,6 +64,21 @@ final class BLEOutgoingPacketQueue {
         return queues[deviceID]?.first
     }
     
+    // Called only before starting a new physical write. Once writing begins,
+    // peek/dequeue must continue to refer to the same head packet.
+    func selectNext(for deviceID: UUID) -> OutgoingPacket? {
+        guard var queue = queues[deviceID],
+              let index = controlScheduler.nextIndex(in: queue, for: deviceID, isControl: { $0.isControl }) else {
+            return nil
+        }
+        if index != 0 {
+            let packet = queue.remove(at: index)
+            queue.insert(packet, at: 0)
+            queues[deviceID] = queue
+        }
+        return queue.first
+    }
+
     // MARK: - 先頭パケット削除
 
     @discardableResult
@@ -76,9 +91,11 @@ final class BLEOutgoingPacketQueue {
         }
 
         let packet = queue.removeFirst()
+        controlScheduler.didSend(isControl: packet.isControl, for: deviceID)
 
         if queue.isEmpty {
             queues.removeValue(forKey: deviceID)
+            controlScheduler.clear(for: deviceID)
         } else {
             queues[deviceID] = queue
         }
@@ -91,6 +108,7 @@ final class BLEOutgoingPacketQueue {
     func clear(for deviceID: UUID) {
 
         queues.removeValue(forKey: deviceID)
+        controlScheduler.clear(for: deviceID)
     }
     
     // MARK: - パケット数取得
@@ -160,8 +178,57 @@ final class BLEOutgoingPacketQueue {
 
         if remainingPackets.isEmpty {
             queues.removeValue(forKey: deviceID)
+            controlScheduler.clear(for: deviceID)
         } else {
             queues[deviceID] = remainingPackets
         }
+    }
+}
+
+
+/// Prioritize up to four consecutive ACKs while retaining FIFO within each
+/// packet kind. Data gets a turn even when new ACKs arrive continuously.
+struct BLEControlPacketScheduler {
+    private var consecutiveControls: [UUID: Int] = [:]
+    private var pendingControls: [UUID: Int] = [:]
+    private let maximumControlBurst = 4
+
+    func nextIndex<Packet>(in packets: [Packet], for peer: UUID,
+                           isControl: (Packet) -> Bool) -> Int? {
+        guard !packets.isEmpty else { return nil }
+        guard pendingControls[peer, default: 0] > 0 else { return 0 }
+        if consecutiveControls[peer, default: 0] >= maximumControlBurst {
+            return packets.firstIndex(where: { !isControl($0) }) ?? 0
+        }
+        return packets.firstIndex(where: isControl) ?? 0
+    }
+
+    mutating func didEnqueue(controls: Int, for peer: UUID) {
+        guard controls > 0 else { return }
+        pendingControls[peer, default: 0] += controls
+    }
+
+    mutating func didSend(isControl: Bool, for peer: UUID) {
+        if isControl {
+            consecutiveControls[peer] = min(maximumControlBurst, consecutiveControls[peer, default: 0] + 1)
+            let remaining = pendingControls[peer, default: 0] - 1
+            if remaining > 0 {
+                pendingControls[peer] = remaining
+            } else {
+                pendingControls.removeValue(forKey: peer)
+            }
+        } else {
+            consecutiveControls.removeValue(forKey: peer)
+        }
+    }
+
+    mutating func clear(for peer: UUID) {
+        consecutiveControls.removeValue(forKey: peer)
+        pendingControls.removeValue(forKey: peer)
+    }
+
+    mutating func clearAll() {
+        consecutiveControls.removeAll()
+        pendingControls.removeAll()
     }
 }

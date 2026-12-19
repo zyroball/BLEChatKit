@@ -606,7 +606,7 @@ public func debugEnableNotification(for deviceID: UUID) {
               let peripheral = discoveredPeripherals[deviceID],
               peripheral.state == .connected,
               let characteristic = messageCharacteristics[deviceID],
-              let packet = outgoingPacketQueue.peek(for: deviceID)
+              let packet = outgoingPacketQueue.selectNext(for: deviceID)
         else {
             return
         }

@@ -60,6 +60,7 @@ private var debugAcknowledgmentEnabled = true
     private var peripheralManager: CBPeripheralManager!
     private var messageCharacteristic: CBMutableCharacteristic?
     private var notificationQueues: [UUID: [NotificationItem]] = [:]
+    private var controlScheduler = BLEControlPacketScheduler()
     // CentralごとのACK待機中messageID
     private var pendingOutgoingAcknowledgments: [UUID: Set<UUID>] = [:]
     // ACK未着時の再送用パケットを保持
@@ -449,7 +450,9 @@ private var debugAcknowledgmentEnabled = true
         defer { sendLoopGate.end(peer: centralID, token: loopToken) }
 
         var didSendPacket = false
-        while let item = notificationQueues[centralID]?.first {
+        while let index = notificationQueues[centralID].flatMap({ queue in
+            controlScheduler.nextIndex(in: queue, for: centralID, isControl: { $0.kind == .acknowledgment })
+        }), let item = notificationQueues[centralID]?[index] {
             guard sendLoopGate.owns(peer: centralID, token: loopToken),
                   messageCharacteristic === characteristic,
                   subscribedCentrals[centralID] != nil else { return }
@@ -475,7 +478,8 @@ private var debugAcknowledgmentEnabled = true
                 break
             }
 
-            notificationQueues[centralID]?.removeFirst()
+            notificationQueues[centralID]?.remove(at: index)
+            controlScheduler.didSend(isControl: item.kind == .acknowledgment, for: centralID)
             didSendPacket = true
             let isFinal = item.kind == .message && item.chunkIndex != nil && item.totalChunks != nil && item.chunkIndex == (item.totalChunks ?? 0) - 1
             if isFinal { sendLedger.markFinalSubmitted(wire: item.messageID, peer: centralID) }
@@ -521,6 +525,7 @@ private var debugAcknowledgmentEnabled = true
 
             if notificationQueues[centralID]?.isEmpty == true {
                 notificationQueues.removeValue(forKey: centralID)
+                controlScheduler.clear(for: centralID)
             }
         }
 
@@ -620,6 +625,7 @@ private var debugAcknowledgmentEnabled = true
             }
             if notificationQueues[centralID]?.isEmpty == true {
                 notificationQueues.removeValue(forKey: centralID)
+                controlScheduler.clear(for: centralID)
                 cancelNotificationTimeout(for: centralID)
             }
             if let callerID = sendLedger.finish(wire: messageID, peer: centralID) {
@@ -715,6 +721,7 @@ private var debugAcknowledgmentEnabled = true
 
         // 送信キューをすべて削除
         notificationQueues.removeAll()
+        controlScheduler.clearAll()
 
         // タイムアウト監視をすべて解除
         for task in notificationTimeoutTasks.values
@@ -806,6 +813,7 @@ private var debugAcknowledgmentEnabled = true
                 forKey: centralID
             ) ?? []
 
+            self.controlScheduler.clear(for: centralID)
             self.cancelNotificationTimeout(for: centralID)
             self.sendLoopGate.invalidate(peer: centralID)
 
@@ -991,6 +999,7 @@ guard debugAcknowledgmentEnabled else {
         )
 
         notificationQueues[centralID, default: []].append(item)
+        controlScheduler.didEnqueue(controls: 1, for: centralID)
 
         sendNextNotification(
             to: centralID,
@@ -1543,6 +1552,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         let pendingItems = notificationQueues.removeValue(
             forKey: centralID
         ) ?? []
+        controlScheduler.clear(for: centralID)
         // ACK待機中のメッセージIDを取得して削除
         let awaitingAckMessageIDs =
             pendingOutgoingAcknowledgments.removeValue(
