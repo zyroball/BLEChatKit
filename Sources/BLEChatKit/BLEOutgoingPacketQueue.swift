@@ -37,7 +37,7 @@ final class BLEOutgoingPacketQueue {
         }
     }
 
-    private var queues: [UUID: [OutgoingPacket]] = [:]
+    private var queues: [UUID: BLEPacketBuffer<OutgoingPacket>] = [:]
     private var controlScheduler = BLEControlPacketScheduler()
     // 送信待ちパケットが存在する全デバイスID
     var allDeviceIDs: [UUID] {
@@ -70,37 +70,22 @@ final class BLEOutgoingPacketQueue {
     // Called only before starting a new physical write. Once writing begins,
     // peek/dequeue must continue to refer to the same head packet.
     func selectNext(for deviceID: UUID) -> OutgoingPacket? {
-        guard var queue = queues[deviceID],
-              let index = controlScheduler.nextIndex(in: queue, for: deviceID, isControl: { $0.isControl }) else {
-            return nil
-        }
-        if index != 0 {
-            let packet = queue.remove(at: index)
-            queue.insert(packet, at: 0)
-            queues[deviceID] = queue
-        }
-        return queue.first
+        guard let index = queues[deviceID].flatMap({
+            controlScheduler.nextIndex(in: $0, for: deviceID, isControl: { $0.isControl })
+        }) else { return nil }
+        if index != 0 { queues[deviceID]?.moveToFront(at: index) }
+        return peek(for: deviceID)
     }
-
-    // MARK: - 先頭パケット削除
 
     @discardableResult
     func dequeue(for deviceID: UUID) -> OutgoingPacket? {
-
-        guard var queue = queues[deviceID],
-              !queue.isEmpty
-        else {
-            return nil
-        }
-
-        let packet = queue.removeFirst()
+        guard queues[deviceID]?.isEmpty == false,
+              let packet = queues[deviceID]?.remove(at: 0) else { return nil }
         controlScheduler.didSend(isControl: packet.isControl, for: deviceID)
 
-        if queue.isEmpty {
+        if queues[deviceID]?.isEmpty == true {
             queues.removeValue(forKey: deviceID)
             controlScheduler.clear(for: deviceID)
-        } else {
-            queues[deviceID] = queue
         }
 
         return packet
@@ -187,7 +172,7 @@ final class BLEOutgoingPacketQueue {
             queues.removeValue(forKey: deviceID)
             controlScheduler.clear(for: deviceID)
         } else {
-            queues[deviceID] = remainingPackets
+            queues[deviceID] = BLEPacketBuffer(remainingPackets)
         }
     }
 }
@@ -200,7 +185,7 @@ struct BLEControlPacketScheduler {
     private var pendingControls: [UUID: Int] = [:]
     private let maximumControlBurst = 4
 
-    func nextIndex<Packet>(in packets: [Packet], for peer: UUID,
+    func nextIndex<Packet>(in packets: BLEPacketBuffer<Packet>, for peer: UUID,
                            isControl: (Packet) -> Bool) -> Int? {
         guard !packets.isEmpty else { return nil }
         guard pendingControls[peer, default: 0] > 0 else { return 0 }

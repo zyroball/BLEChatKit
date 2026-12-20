@@ -197,10 +197,12 @@ public final class BLECentral: NSObject
             return deviceID
         }
 
+#if DEBUG
         print(
             "[BLECentral] Disconnecting active peripherals:",
             activeDeviceIDs.count
         )
+#endif
 
         for deviceID in activeDeviceIDs {
             disconnect(from: deviceID)
@@ -287,7 +289,9 @@ public final class BLECentral: NSObject
     public func disconnect(from deviceID: UUID)
     {
         endPreparation(deviceID)
+#if DEBUG
         print("[BLECentral] Explicit disconnect requested:", deviceID)
+#endif
         guard let peripheral = discoveredPeripherals[deviceID]
         else {
             return
@@ -312,15 +316,19 @@ public final class BLECentral: NSObject
             ]
         )
         
+#if DEBUG
         print(
             "[BLEChatKit] Pending packets before disconnect:",
             outgoingPacketQueue.count(for: deviceID)
         )
+#endif
         
+#if DEBUG
         print(
             "[BLEChatKit] Pending message IDs:",
             outgoingPacketQueue.messageIDs(for: deviceID)
         )
+#endif
 
         let failed = detachPendingMessages(for: deviceID)
         connection.updateState(for: peripheral, to: .disconnecting)
@@ -406,12 +414,14 @@ public final class BLECentral: NSObject
                 return
             }
 
+#if DEBUG
             print(
                 "[BLECentral] ACK timeout:",
                 messageID,
                 "device:",
                 deviceID
             )
+#endif
             self.retryPendingAcknowledgment(
                 messageID: messageID,
                 for: deviceID
@@ -435,10 +445,14 @@ public final class BLECentral: NSObject
             return
         }
 
+#if DEBUG
         print(
             "[BLECentral] Disconnecting due to internal error:",
             deviceID
         )
+#else
+        print("[BLECentral] Disconnecting due to internal error")
+#endif
 
         disconnectingDevices.insert(deviceID)
 
@@ -563,12 +577,16 @@ public func debugEnableNotification(for deviceID: UUID) {
               messageCharacteristics[deviceID] != nil,
               !disconnectingDevices.contains(deviceID)
         else {
+#if DEBUG
             print("[BLECentral] ACK enqueue skipped:", messageID)
+#endif
             return
         }
 
         guard enqueueAcknowledgment(messageID: messageID, to: deviceID) else { return }
+#if DEBUG
         print("[BLECentral] ACK enqueued:", messageID)
+#endif
         sendNextPacket(to: deviceID)
     }
 
@@ -613,10 +631,12 @@ public func debugEnableNotification(for deviceID: UUID) {
 
     // Shared admission path: tests can stage real packets without CoreBluetooth.
     func enqueueMessagePackets(_ packets: [BLEMessagePacket], callerID: UUID, to deviceID: UUID) throws {
+#if DEBUG
         print(
             "[BLECentral] Chunk count:",
             packets.count
         )
+#endif
 
         // 各パケットに最終チャンク情報を付与
         let outgoingPackets = try packets.enumerated().map { index, packet in
@@ -789,7 +809,11 @@ public func debugEnableNotification(for deviceID: UUID) {
             else {
                 return
             }
+#if DEBUG
             print("BLE write timeout:", deviceID)
+#else
+            print("BLE write timeout")
+#endif
 
             // 切断処理中にする
             self.disconnectingDevices.insert(deviceID)
@@ -904,10 +928,14 @@ public func debugEnableNotification(for deviceID: UUID) {
         }
 
         guard pending.retryCount < BLEAcknowledgmentPolicy.retryLimit else {
+#if DEBUG
             print(
                 "[BLECentral] ACK retry limit reached:",
                 messageID
             )
+#else
+            print("[BLECentral] ACK retry limit reached")
+#endif
 
             failPendingAcknowledgment(
                 messageID: messageID,
@@ -932,10 +960,12 @@ public func debugEnableNotification(for deviceID: UUID) {
             messageID: messageID,
             for: deviceID
         ) else {
+#if DEBUG
             print(
                 "[BLECentral] ACK retry waiting for write completion:",
                 messageID
             )
+#endif
 
             // 既存キューの送信を継続
             sendNextPacket(to: deviceID)
@@ -949,12 +979,14 @@ public func debugEnableNotification(for deviceID: UUID) {
 
         pendingAcknowledgments[deviceID]?[messageID] = pending
 
+#if DEBUG
         print(
             "[BLECentral] ACK retry:",
             pending.retryCount,
             "message:",
             messageID
         )
+#endif
 
         // ACK未受信メッセージのパケットを再送キューへ登録
         outgoingPacketQueue.enqueue(
@@ -1110,16 +1142,20 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         discoveringServiceDevices.insert(deviceID)
 
         // サービス探索を開始
+#if DEBUG
         print(
             "[BLECentral] discoverServices:",
             deviceID
         )
+#endif
 
         peripheral.discoverServices([
             BLEUUID.service
         ])
         
+#if DEBUG
         print("BLE connected:", deviceID)
+#endif
     }
 
     public func centralManager(
@@ -1197,7 +1233,9 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         // 切断したデバイスの分割受信バッファを破棄
         messageAssembler.resetPendingMessages(for: deviceID)
 
+#if DEBUG
         print("[BLECentral] Disconnected:", deviceID)
+#endif
 
         let failed = detachPendingMessages(for: deviceID)
         let disconnectError = error ?? NSError(
@@ -1214,10 +1252,14 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         }
         // 実際の切断エラーがある場合のみ通知
         if !cancelled, let error {
+#if DEBUG
             print(
                 "[BLECentral] Disconnect error:",
                 error.localizedDescription
             )
+#else
+            print("[BLECentral] Disconnect error")
+#endif
 
             connection.delegate?.connectionDidFail(
                 deviceID: deviceID,
@@ -1304,16 +1346,20 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
     {
         let deviceID = peripheral.identifier
 
+#if DEBUG
         print(
             "[BLECentral] Services modified:",
             deviceID
         )
+#endif
 
         for service in invalidatedServices {
+#if DEBUG
             print(
                 "[BLECentral] Invalidated service:",
                 service.uuid
             )
+#endif
         }
 
         guard discoveredPeripherals[deviceID] === peripheral,
@@ -1374,7 +1420,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         writingDevices.remove(deviceID)
         retryCounts.removeValue(forKey: deviceID)
         if let error {
+#if DEBUG
             print("[BLECentral] Direct write failed:", deviceID, error)
+#else
+            print("[BLECentral] Direct write failed")
+#endif
         }
         return true
     }
@@ -1428,7 +1478,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             guard retryCount < maxRetryCount
             else
             {
+#if DEBUG
                 print("BLE send failed:", deviceID, error)
+#else
+                print("BLE send failed")
+#endif
 
                 disconnectingDevices.insert(deviceID)
 
@@ -1453,7 +1507,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
             retryCounts[deviceID] = retryCount + 1
 
+#if DEBUG
             print("BLE retry:",retryCount + 1,"/",maxRetryCount)
+#endif
 
             // 同じチャンクを再送
             startWriteTimeout(for: deviceID)
@@ -1540,10 +1596,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             // 再探索中として登録
             discoveringServiceDevices.insert(deviceID)
 
+#if DEBUG
             print(
                 "[BLECentral] Executing pending rediscovery:",
                 deviceID
             )
+#endif
 
             peripheral.discoverServices([
                 BLEUUID.service
@@ -1555,10 +1613,14 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         guard error == nil,
               let services = peripheral.services
         else {
+#if DEBUG
             print(
                 "[BLECentral] Service discovery failed:",
                 String(describing: error)
             )
+#else
+            print("[BLECentral] Service discovery failed")
+#endif
 
             let discoveryError = error ?? NSError(
                 domain: "BLEChatKit",
@@ -1574,20 +1636,26 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             return
         }
 
+#if DEBUG
         print(
             "[BLECentral] Service count:",
             services.count
         )
+#endif
 
         for service in services {
+#if DEBUG
             print(
                 "[BLECentral] Service UUID:",
                 service.uuid
             )
+#endif
         }
         
         guard let service = services.first(where: { $0.uuid == BLEUUID.service }) else {
+#if DEBUG
             print("[BLECentral] BLEChatKit service not found:", deviceID)
+#endif
 
             let serviceError = NSError(
                 domain: "BLEChatKit",
@@ -1622,10 +1690,14 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
               let characteristics = service.characteristics
         else {
 
+#if DEBUG
             print(
                 "[BLECentral] Characteristic discovery failed:",
                 String(describing: error)
             )
+#else
+            print("[BLECentral] Characteristic discovery failed")
+#endif
 
             let discoveryError = error ?? NSError(
                 domain: "BLEChatKit",
@@ -1644,7 +1716,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         guard characteristics.contains(where: {
             $0.uuid == BLEUUID.message
         }) else {
+#if DEBUG
             print("[BLECentral] Message characteristic not found:", deviceID)
+#endif
 
             let characteristicError = NSError(
                 domain: "BLEChatKit",
@@ -1666,10 +1740,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             guard characteristic.properties.contains(.notify),
                   characteristic.properties.contains(.write)
             else {
+#if DEBUG
                 print(
                     "[BLECentral] Required properties not supported:",
                     deviceID
                 )
+#endif
 
                 let propertyError = NSError(
                     domain: "BLEChatKit",
@@ -1697,26 +1773,32 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                     // 同じCharacteristicなら重複購読しない
                     if subscribingCharacteristic === characteristic {
 
+#if DEBUG
                         print(
                             "[BLECentral] Notification subscription pending:",
                             deviceID
                         )
+#endif
 
                         continue
                     }
 
                     // 別のCharacteristicに変更された
+#if DEBUG
                     print(
                         "[BLECentral] Characteristic changed while subscribing:",
                         deviceID
                     )
+#endif
 
                 } else {
 
+#if DEBUG
                     print(
                         "[BLECentral] Subscription state inconsistent:",
                         deviceID
                     )
+#endif
                 }
 
                 // 古い購読待機状態を解除
@@ -1726,20 +1808,24 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
             // すでに通知購読済みなら再要求しない
             guard !characteristic.isNotifying else {
+#if DEBUG
                 print(
                     "[BLECentral] Already notifying:",
                     deviceID
                 )
+#endif
 
                 if peripheral.state == .connected,
                    !disconnectingDevices.contains(deviceID) {
                     endPreparation(deviceID)
                     delegate?.centralDidBecomeReady(deviceID: deviceID)
                 } else {
+#if DEBUG
                     print(
                         "[BLECentral] Ready skipped (disconnected):",
                         deviceID
                     )
+#endif
                 }
 
                 continue
@@ -1751,7 +1837,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             // 購読対象のCharacteristicを記録
             subscribingCharacteristics[deviceID] = characteristic
 
+#if DEBUG
             print("[BLECentral] setNotifyValue:", deviceID)
+#endif
 
             // 通知購読開始
             peripheral.setNotifyValue(
@@ -1767,9 +1855,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
     {
         let deviceID = peripheral.identifier
         
+#if DEBUG
         print("[BLECentral] Notification state updated:", deviceID)
         print("[BLECentral] Characteristic UUID:", characteristic.uuid)
         print("[BLECentral] Is notifying:", characteristic.isNotifying)
+#endif
         
         // 対象Characteristic以外は処理しない
         guard characteristic.uuid == BLEUUID.message,
@@ -1782,10 +1872,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         guard let currentCharacteristic = messageCharacteristics[deviceID],
               currentCharacteristic === characteristic
         else {
+#if DEBUG
             print(
                 "[BLECentral] Ignoring stale notification callback:",
                 deviceID
             )
+#endif
             
             return
         }
@@ -1815,10 +1907,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         guard peripheral.state == .connected,
               !disconnectingDevices.contains(deviceID)
         else {
+#if DEBUG
             print(
                 "[BLECentral] Ready skipped (disconnected):",
                 deviceID
             )
+#endif
             return
         }
 
@@ -1831,21 +1925,25 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             pendingAcknowledgments[deviceID]?[messageID],
               sendLedger.canAcceptACK(wire: messageID, peer: deviceID)
         else {
+#if DEBUG
             print(
                 "[BLECentral] Unknown ACK:",
                 messageID,
                 "from:",
                 deviceID
             )
+#endif
             return
         }
 
+#if DEBUG
         print(
             "[BLECentral] ACK matched:",
             pending.messageID,
             "from:",
             deviceID
         )
+#endif
         
         cancelAcknowledgmentTimeout(
             messageID: messageID,
@@ -1890,10 +1988,14 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
     @discardableResult
     func handleNotificationState(for deviceID: UUID, isNotifying: Bool, error: Error?) -> Bool {
         if let error {
+#if DEBUG
             print(
                 "[BLECentral] Notification error:",
                 error
             )
+#else
+            print("[BLECentral] Notification error")
+#endif
 
             failPendingMessages(for: deviceID, error: error) {
                 // Internal state is detached; publish route removal before failure.
@@ -1905,10 +2007,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         }
         
         guard isNotifying else {
+#if DEBUG
             print(
                 "[BLECentral] Notification disabled:",
                 deviceID
             )
+#endif
 
             let notificationError = NSError(
                 domain: "BLEChatKit",
@@ -1944,8 +2048,8 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             String(describing: error)
         )
 #else
-        if let error {
-            print("[BLECentral] Notification receive failed:", error)
+        if error != nil {
+            print("[BLECentral] Notification receive failed")
         }
 #endif
         
@@ -1980,7 +2084,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 // 受信完了済みのメッセージは重複処理しない
                 if let duplicate = messageAssembler.duplicateDisposition(packet, from: peripheral.identifier) {
                     if duplicate == .acknowledge {
+#if DEBUG
                         print("[BLECentral] Duplicate message, re-ACK:", packet.messageID)
+#endif
                         sendAcknowledgment(messageID: packet.messageID, to: peripheral.identifier)
                     }
                     return
@@ -2022,7 +2128,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         }
         catch
         {
+#if DEBUG
             print("BLE message decode error: \(error)")
+#else
+            print("BLE message decode error")
+#endif
         }
     }
 }

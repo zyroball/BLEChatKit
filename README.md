@@ -13,6 +13,10 @@ BLEChatKit is a Swift Package for building Bluetooth Low Energy (BLE) communicat
 
 ## Message Delivery Semantics
 
+A true return from `send` means the queue accepted the message. Older
+documentation described Peripheral enqueue as completion. Use
+`onSendCompleted` for success and `onSendFailed` for terminal failure.
+
 For messages accepted by `BLEChatManager.send`, both directions report
 `onSendCompleted` when the sender receives a matching transport ACK.
 The receiver generates this ACK after reassembly and decoding. A Peripheral
@@ -43,6 +47,31 @@ value is a measured optimum or an end-to-end delivery deadline.
   duplicate refreshes its entry. Long transfers, eviction or restarts can
   exceed this protection. Use a fresh UUID for new content. See
   [send identity and delayed ACKs](Docs/SendIdentityCompatibility.md).
+
+## Connection state and lifecycle
+
+`connectionState(for:)` reports `.connected` while the peer subscribes to the
+local Peripheral. Otherwise it reports the Central state (default
+`.disconnected`). The connection-state delegate tracks Central transitions,
+so it can report a disconnect while the other route is still usable.
+Use `isReady(for:)` for sending. Either a local subscription or a prepared
+Central route suffices. A Central connection alone can still be preparing GATT.
+
+`stop()` clears both Ready sets, reports NotReady for each previously ready
+peer, stops scanning, requests Central disconnects and stops advertising with
+service removal. Physical disconnects are asynchronous. A reentrant `start()`
+waits for local cleanup. Starting resumes discovery and advertising when
+Bluetooth is available. The app still chooses which discovered peers to connect to.
+
+When changing the advertised name, the Peripheral waits up to ten 100 ms
+intervals for the old advertisement to stop. If the old name remains active,
+`chatManagerDidFail` reports NSError domain `BLEChatKit`, code 1015 once.
+A newer change, stop or radio shutdown invalidates earlier polls. To retry the
+same name, stop and start the manager when interrupting connections is acceptable.
+
+Debug builds include transport details. Release diagnostics use fixed error
+descriptions without peer names, IDs or payloads. Delegate errors still carry
+their original details. Applications control their own logging.
 
 ## Security and trust boundaries
 

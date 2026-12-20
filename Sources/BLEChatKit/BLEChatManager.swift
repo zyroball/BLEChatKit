@@ -20,9 +20,11 @@ public final class BLEChatManager
     private var readyCentralDeviceIDs = Set<UUID>()
     private var connectionStates: [UUID: BLEConnectionState] = [:]
     
+    /// Central・Peripheralのいずれも、対応する通信ACKを受信した時点で通知する。
     public var onSendCompleted: ((_ messageID: UUID,
                                   _ deviceID: UUID) -> Void)?
     
+    /// 再送上限や切断などによる送信失敗。ACK未受信でも相手に届いている場合がある。
     public var onSendFailed: ((_ messageID: UUID?,
                                _ deviceID: UUID,
                                _ error: Error) -> Void)?
@@ -128,8 +130,9 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
 
     /// BLEデバイスのスキャンと広告を停止する。
     ///
-    /// 既存のBLE接続は切断しない。
-    /// 接続を切断する場合は disconnect(from:) を使用する。
+    /// 両経路のReadyを解除して対象ごとにNotReadyを通知し、Centralの切断と
+    /// Peripheralのサービス削除を要求する。物理切断の完了は待たない。
+    /// 停止処理中のstart()は後処理の終了後に実行する。
     public func stop() {
         if isStopping { restartAfterStop = false; return }
         isStopping = true
@@ -148,7 +151,9 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
         central.disconnectAllActivePeripherals()
         peripheral.stopAndRemoveServices()
 
+#if DEBUG
         print("[BLEChatManager] Stop requested")
+#endif
         let restart = restartAfterStop
         restartAfterStop = false
         isStopping = false
@@ -187,13 +192,16 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
     }
 
     
+    /// trueは送信受付。完了はonSendCompleted、失敗はonSendFailedで確認する。
     @discardableResult
     public func send(_ message: String,
                      to deviceID: UUID,
                      messageID: UUID = UUID()) throws -> Bool
     {
         try sendUsingReadyRoute(to: deviceID, centralSend: {
+#if DEBUG
             print("[BLEChatKit] Central chunked send:", deviceID)
+#endif
             try central.sendChunked(message, to: deviceID, messageID: messageID)
             return true
         }, peripheralSend: {
@@ -214,17 +222,14 @@ public func debugSetAcknowledgmentEnabled(_ enabled: Bool) {
         return false
     }
 
+    /// 広告名切替の停止待ちが上限に達するとchatManagerDidFailにBLEChatKit 1015を通知する。
     public func setAdvertisementLocalName(_ name: String?) {
         peripheral.setAdvertisementLocalName(name)
     }
     
-    /// Central側のBLE接続状態を取得する。
-    ///
-    /// Peripheral側の購読状態は含まない。
-    /// Peripheral側のみで通信している場合、
-    /// .disconnected を返すことがある。
-    ///
-    /// 送信可能かどうかは isReady(for:) で判定する。
+    /// Peripheral側で購読中なら.connected、それ以外はCentralの状態を返す。
+    /// 状態変更のDelegate通知はCentral側の遷移を示す。
+    /// GATT準備中でも.connectedになり得るため、送信可否はisReady(for:)で確認する。
     public func connectionState(for deviceID: UUID) -> BLEConnectionState {
 
         if peripheralCentralIDs.contains(deviceID) {
@@ -265,10 +270,12 @@ extension BLEChatManager: BLECentralDelegate
             return
         }
 
+#if DEBUG
         print(
             "[BLEChatManager] Central service invalidated:",
             deviceID
         )
+#endif
 
         // Peripheral側もReadyなら、全体のReadyは維持
         if !isReady(for: deviceID) {
@@ -282,7 +289,9 @@ extension BLEChatManager: BLECentralDelegate
                                         to deviceID: UUID)
     {
 
+#if DEBUG
         print("BLE message sent:",messageID,"to:",deviceID)
+#endif
 
         onSendCompleted?(messageID,deviceID)
     }
@@ -324,9 +333,11 @@ extension BLEChatManager: BLECentralDelegate
         error: Error
     ) {
         print("[BLEChatKit] Send failed")
+#if DEBUG
         print("[BLEChatKit] Message ID:", messageID)
         print("[BLEChatKit] Device ID:", deviceID)
         print("[BLEChatKit] Error:", error.localizedDescription)
+#endif
 
         onSendFailed?(messageID, deviceID, error)
     }
@@ -354,10 +365,12 @@ extension BLEChatManager: BLECentralDelegate
 
         // BLEChatKit停止中はReady登録しない
         guard shouldRun else {
+#if DEBUG
             print(
                 "[BLEChatManager] Ignoring Central Ready while stopped:",
                 deviceID
             )
+#endif
             return
         }
 
@@ -365,12 +378,14 @@ extension BLEChatManager: BLECentralDelegate
 
         let inserted = readyCentralDeviceIDs.insert(deviceID).inserted
 
+#if DEBUG
         print(
             "[BLEChatManager] Central Ready:",
             deviceID,
             "inserted:",
             inserted
         )
+#endif
 
         guard inserted && !wasReady else {
             return
@@ -388,10 +403,12 @@ extension BLEChatManager: BLECentralDelegate
             return
         }
 
+#if DEBUG
         print(
             "[BLEChatManager] Central NotReady:",
             deviceID
         )
+#endif
 
         // Peripheral側でもReadyならNotReadyにはしない
         guard !isReady(for: deviceID) else {
@@ -511,7 +528,11 @@ extension BLEChatManager: BLEPeripheralDelegate
     public func peripheralDidFailToSend(to centralID: UUID,
                                  error: Error)
     {
+#if DEBUG
         print("BLE peripheral send failed:", centralID, error)
+#else
+        print("BLE peripheral send failed")
+#endif
 
            onSendFailed?(nil, centralID, error)
     }
@@ -519,10 +540,12 @@ extension BLEChatManager: BLEPeripheralDelegate
     public func peripheralDidSubscribe(centralID: UUID)
     {
         guard shouldRun else {
+#if DEBUG
             print(
                 "[BLEChatManager] Ignoring subscribe while stopped:",
                 centralID
             )
+#endif
             return
         }
 
@@ -534,10 +557,12 @@ extension BLEChatManager: BLEPeripheralDelegate
             return
         }
 
+#if DEBUG
         print(
             "[BLEChatManager] Peripheral Ready:",
             centralID
         )
+#endif
 
         guard !wasReady else {
             return
@@ -550,7 +575,9 @@ extension BLEChatManager: BLEPeripheralDelegate
 
     public func peripheralDidUnsubscribe(centralID: UUID) {
 
+#if DEBUG
         print("[BLEChatManager] Unsubscribe callback:", centralID)
+#endif
 
         let removed = peripheralCentralIDs.remove(centralID)
 
@@ -558,17 +585,23 @@ extension BLEChatManager: BLEPeripheralDelegate
             return
         }
 
+#if DEBUG
         print("[BLEChatManager] Peripheral Unsubscribed:", centralID)
+#endif
 
+#if DEBUG
         print(
             "[BLEChatManager] Is ready:",
             isReady(for: centralID)
         )
+#endif
 
+#if DEBUG
         print(
             "[BLEChatManager] Ready devices after unsubscribe:",
             readyDeviceIDs
         )
+#endif
 
         // STEP89-㉔ 追加
         if !isReady(for: centralID) {
@@ -579,13 +612,19 @@ extension BLEChatManager: BLEPeripheralDelegate
     }
 
     public func peripheralDidStartAdvertising() {
+#if DEBUG
         print("[BLEChatKit] Advertising started")
+#endif
     }
 
     public func peripheralDidFailToAdvertise(
         error: Error
     ) {
+#if DEBUG
         print("[BLEChatKit] Advertising failed:", error)
+#else
+        print("[BLEChatKit] Advertising failed")
+#endif
 
         delegate?.chatManagerDidFail(error)
     }
@@ -603,10 +642,12 @@ extension BLEChatManager: BLEPeripheralDelegate
     public func peripheralDidFinishEnqueuing(
         to centralID: UUID
     ) {
+#if DEBUG
         print(
             "[BLEChatManager] Peripheral enqueue completed:",
             centralID
         )
+#endif
     }
     
     
@@ -614,12 +655,14 @@ extension BLEChatManager: BLEPeripheralDelegate
         messageID: UUID,
         to centralID: UUID
     ) {
+#if DEBUG
         print(
             "[BLEChatManager] Message enqueue completed:",
             messageID,
             "to:",
             centralID
         )
+#endif
 
         // ACK受信前なので送信完了通知は行わない
         // onSendCompleted?(messageID, centralID)
@@ -630,12 +673,14 @@ extension BLEChatManager: BLEPeripheralDelegate
         messageID: UUID,
         from centralID: UUID
     ) {
+#if DEBUG
         print(
             "[BLEChatManager] Peripheral ACK confirmed:",
             messageID,
             "from:",
             centralID
         )
+#endif
 
         // ACK確認後に正式な送信完了を通知
         onSendCompleted?(messageID, centralID)
@@ -647,6 +692,7 @@ extension BLEChatManager: BLEPeripheralDelegate
         to centralID: UUID,
         error: Error
     ) {
+#if DEBUG
         print(
             "[BLEChatManager] Peripheral message failed:",
             messageID,
@@ -655,6 +701,9 @@ extension BLEChatManager: BLEPeripheralDelegate
             "error:",
             error
         )
+#else
+        print("[BLEChatManager] Peripheral message failed")
+#endif
 
         onSendFailed?(
             messageID,

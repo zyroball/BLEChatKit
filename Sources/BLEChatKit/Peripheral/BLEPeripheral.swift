@@ -59,7 +59,7 @@ private var debugAcknowledgmentEnabled = true
     var sendLedger = BLESendLedger()
     private var peripheralManager: CBPeripheralManager!
     private var messageCharacteristic: CBMutableCharacteristic?
-    private var notificationQueues: [UUID: [NotificationItem]] = [:]
+    private var notificationQueues: [UUID: BLEPacketBuffer<NotificationItem>] = [:]
     private var controlScheduler = BLEControlPacketScheduler()
     // CentralごとのACK待機中messageID
     private var pendingOutgoingAcknowledgments: [UUID: Set<UUID>] = [:]
@@ -93,7 +93,10 @@ private var debugAcknowledgmentEnabled = true
     private var advertisingRetryTask: Task<Void, Never>?
     private var remainingAdvertisingRetries = 3
 
+    private var advertisingRestart = BLEAdvertisingRestart()
+
     private func resetAdvertisingRetry() {
+        advertisingRestart.cancel()
         advertisingRetryTask?.cancel()
         advertisingRetryTask = nil
         remainingAdvertisingRetries = 3
@@ -139,7 +142,7 @@ private var debugAcknowledgmentEnabled = true
             peripheralManager.stopAdvertising()
         }
 
-        advertise(restartRetries: 10)
+        restartAdvertising()
     }
 
     public override init()
@@ -225,11 +228,18 @@ private var debugAcknowledgmentEnabled = true
         messageCharacteristic = characteristic
         serviceReady = false
 
+#if DEBUG
         print("[BLEPeripheral] Registering service:", service.uuid)
+#endif
         peripheralManager.add(service)
     }
 
-    private func advertise(restartRetries: Int? = nil)
+    private func restartAdvertising() {
+        let token = advertisingRestart.begin()
+        advertise(restart: token)
+    }
+
+    private func advertise(restart: UUID? = nil)
     {
         guard advertisingRequested,
               serviceReady,
@@ -239,31 +249,25 @@ private var debugAcknowledgmentEnabled = true
             return
         }
 
-        if peripheralManager.isAdvertising {
-
-            guard let remaining = restartRetries else {
-                return
-            }
-
-            guard remaining > 0 else {
-
-                if advertisingLocalNameAtStart != advertisementLocalName {
-                    print("[BLEPeripheral] Advertising restart timed out")
+        if let restart {
+            switch advertisingRestart.poll(restart, advertising: peripheralManager.isAdvertising,
+                                           nameChanged: advertisingLocalNameAtStart != advertisementLocalName) {
+            case .ignore: return
+            case .wait:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.advertise(restart: restart)
                 }
-
                 return
+            case .timeout:
+                let error = NSError(domain: "BLEChatKit", code: 1015,
+                                    userInfo: [NSLocalizedDescriptionKey: "Advertising restart timed out."])
+                delegate?.peripheralDidFailToAdvertise(error: error)
+                return
+            case .start: break
             }
-
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.1
-            ) { [weak self] in
-
-                self?.advertise(
-                    restartRetries: remaining - 1
-                )
-            }
-
-            return
+        } else {
+            guard !peripheralManager.isAdvertising else { return }
+            advertisingRestart.cancel()
         }
 
         var advertisementData: [String: Any] = [
@@ -349,10 +353,12 @@ private var debugAcknowledgmentEnabled = true
             throw BLETransportError.invalidMessage
         }
 
+#if DEBUG
         print(
             "[BLEPeripheral] Sending messageID:",
             messageID
         )
+#endif
 
         let encodedPackets = try packets.enumerated().map { index, packet in
 
@@ -400,10 +406,12 @@ private var debugAcknowledgmentEnabled = true
         ][messageID] = 0
 
 
+#if DEBUG
         print("[BLEPeripheral] Retry packets saved:",
               messageID,
               "count:",
               encodedPackets.count)
+#endif
         
         // ACK待機対象として登録
         pendingOutgoingAcknowledgments[
@@ -411,12 +419,14 @@ private var debugAcknowledgmentEnabled = true
             default: []
         ].insert(messageID)
 
+#if DEBUG
         print(
             "[BLEPeripheral] Waiting for ACK:",
             messageID,
             "from:",
             centralID
         )
+#endif
 
         // 上限以内ならキューに追加
         notificationQueues[centralID, default: []].append(
@@ -509,10 +519,12 @@ private var debugAcknowledgmentEnabled = true
                sendLedger.generation(wire: item.messageID, peer: centralID) == generation,
                let callerID = sendLedger.callerID(wire: item.messageID, peer: centralID) {
 
+#if DEBUG
                 print(
                     "[BLEPeripheral] Message enqueue completed:",
                     item.messageID
                 )
+#endif
                 
                 startOutgoingAcknowledgmentTimeout(
                     messageID: item.messageID,
@@ -537,10 +549,12 @@ private var debugAcknowledgmentEnabled = true
 
             cancelNotificationTimeout(for: centralID)
 
+#if DEBUG
             print(
                 "[BLEPeripheral] Notification queue drained:",
                 centralID
             )
+#endif
 
             sendLoopGate.notifyDrained(
                 peer: centralID, token: loopToken,
@@ -584,12 +598,14 @@ private var debugAcknowledgmentEnabled = true
                 pendingOutgoingAcknowledgments[centralID] = pending
             }
 
+#if DEBUG
             print(
                 "[BLEPeripheral] ACK matched:",
                 messageID,
                 "from:",
                 centralID
             )
+#endif
             
             // ACK受信済みメッセージの再送データを削除
             if var retryPackets = outgoingRetryPackets[centralID] {
@@ -639,12 +655,14 @@ private var debugAcknowledgmentEnabled = true
             }
         } else {
 
+#if DEBUG
             print(
                 "[BLEPeripheral] Unknown ACK:",
                 messageID,
                 "from:",
                 centralID
             )
+#endif
         }
 
     }
@@ -680,7 +698,11 @@ private var debugAcknowledgmentEnabled = true
         }
         catch
         {
+#if DEBUG
             print("BLE packet decode failed: \(error)")
+#else
+            print("BLE packet decode failed")
+#endif
         }
     }
     
@@ -768,7 +790,9 @@ private var debugAcknowledgmentEnabled = true
             )
         }
 
+#if DEBUG
         print("BLE peripheral connections cleaned up")
+#endif
     }
     
     private func notificationQueueSize(for centralID: UUID) -> Int
@@ -813,7 +837,11 @@ private var debugAcknowledgmentEnabled = true
                 return
             }
 
+#if DEBUG
             print("BLE notification timeout:", centralID)
+#else
+            print("BLE notification timeout")
+#endif
 
             let failedItems = self.notificationQueues.removeValue(
                 forKey: centralID
@@ -938,12 +966,14 @@ private var debugAcknowledgmentEnabled = true
             contentsOf: packets
         )
 
+#if DEBUG
         print(
             "[BLEPeripheral] Retry enqueued:",
             messageID,
             "packets:",
             packets.count
         )
+#endif
 
         // 再送開始
         sendNextNotification(
@@ -1071,12 +1101,14 @@ guard debugAcknowledgmentEnabled else {
                 return
             }
 
+#if DEBUG
             print(
                 "[BLEPeripheral] ACK timeout:",
                 messageID,
                 "from:",
                 centralID
             )
+#endif
 
             self.cancelOutgoingAcknowledgmentTimeout(
                 messageID: messageID,
@@ -1092,21 +1124,27 @@ guard debugAcknowledgmentEnabled else {
                     messageID: messageID,
                     for: centralID
                 ) {
+#if DEBUG
                     print(
                         "[BLEPeripheral] ACK retry:",
                         messageID,
                         "attempt:",
                         attempt
                     )
+#endif
 
                     // 再送を開始できたので失敗通知しない
                     return
                 }
 
+#if DEBUG
                 print(
                     "[BLEPeripheral] ACK retry enqueue failed:",
                     messageID
                 )
+#else
+                print("[BLEPeripheral] ACK retry enqueue failed")
+#endif
             }
             
             // 送信失敗が確定したため再送用データを削除
@@ -1176,7 +1214,9 @@ guard debugAcknowledgmentEnabled else {
         if peripheralManager.state == .poweredOn {
             peripheralManager.removeAllServices()
 
+#if DEBUG
             print("[BLEPeripheral] GATT service removal requested")
+#endif
         }
 
         // サービス登録状態を初期化
@@ -1186,7 +1226,9 @@ guard debugAcknowledgmentEnabled else {
         // 通信状態を初期化
         cleanupAllConnections()
 
+#if DEBUG
         print("[BLEPeripheral] Stop and cleanup requested")
+#endif
     }
     
     
@@ -1348,17 +1390,23 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                     
                     if let duplicate = messageAssembler.duplicateDisposition(packet, from: request.central.identifier) {
                         if duplicate == .acknowledge {
+#if DEBUG
                             print("[BLEPeripheral] Duplicate message, re-ACK:", packet.messageID)
+#endif
                             do {
                                 try sendAcknowledgment(
                                     messageID: packet.messageID,
                                     to: request.central.identifier
                                 )
                             } catch {
+#if DEBUG
                                 print(
                                     "[BLEPeripheral] Duplicate ACK enqueue failed:",
                                     error
                                 )
+#else
+                                print("[BLEPeripheral] Duplicate ACK enqueue failed")
+#endif
                             }
                         }
 
@@ -1394,7 +1442,11 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                 to: request.central.identifier
                             )
                         } catch {
+#if DEBUG
                             print("[BLEPeripheral] ACK enqueue failed:", error)
+#else
+                            print("[BLEPeripheral] ACK enqueue failed")
+#endif
                         }
                     }
                 }
@@ -1414,7 +1466,11 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             }
             catch
             {
+#if DEBUG
                 print("BLE receive error: \(error)")
+#else
+                print("BLE receive error")
+#endif
                 
                 peripheral.respond(
                     to: request,
@@ -1447,9 +1503,11 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                 peripheralManager.removeAllServices()
             }
 
+#if DEBUG
             print(
                 "[BLEPeripheral] Cancelled service registration callback handled"
             )
+#endif
 
             // 停止後に再起動要求があった場合は再登録
             if advertisingRequested,
@@ -1475,7 +1533,9 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         }
 
         serviceReady = true
+#if DEBUG
         print("[BLEPeripheral] Service registered:", service.uuid)
+#endif
 
         if advertisingRequested {
             advertise()
@@ -1509,7 +1569,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
 
         if advertisingLocalNameAtStart != advertisementLocalName {
             peripheral.stopAdvertising()
-            advertise(restartRetries: 10)
+            restartAdvertising()
             return
         }
 
@@ -1532,7 +1592,9 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         // 先に購読デバイスを登録
         subscribedCentrals[centralID] = central
         
+#if DEBUG
         print("[BLEPeripheral] Notification subscribed:", centralID)
+#endif
 
         // 登録完了後にアプリ側へ通知
         delegate?.peripheralDidSubscribe(centralID: centralID)
@@ -1581,10 +1643,12 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         
         // 購読解除したCentralの再送用パケットを削除
         outgoingRetryPackets.removeValue(forKey: centralID)
+#if DEBUG
         print(
             "[BLEPeripheral] Unsubscribed pending messages:",
             pendingMessageIDs.count
         )
+#endif
         
         // 購読解除したCentralの再送回数を削除
         outgoingRetryCounts.removeValue(forKey: centralID)
@@ -1620,9 +1684,13 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             )
         }
 
+#if DEBUG
         print("[BLEPeripheral] Message assembler reset:", centralID)
+#endif
         
 
+#if DEBUG
         print("BLE central unsubscribed:", centralID)
+#endif
     }
 }
