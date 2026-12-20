@@ -213,6 +213,18 @@ public final class BLEMessageAssembler
         return true
     }
 
+    enum DuplicateDisposition {
+        case discard
+        case acknowledge
+    }
+
+    /// A replay still renews the receipt history on every valid chunk.
+    /// Only its final chunk needs an ACK because a sender retries the full message.
+    func duplicateDisposition(_ packet: BLEMessagePacket, from deviceID: UUID) -> DuplicateDisposition? {
+        guard isDuplicatePacket(packet, from: deviceID) else { return nil }
+        return packet.chunkIndex == packet.totalChunks - 1 ? .acknowledge : .discard
+    }
+
     public func removeExpiredMessages()
     {
         lock.lock()

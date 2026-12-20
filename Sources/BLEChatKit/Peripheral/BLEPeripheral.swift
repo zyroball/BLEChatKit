@@ -1339,8 +1339,9 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                     // 分割パケットをデコード
                     let packet = try BLEMessagePacket.decode(from: data)
                     
-                    if messageAssembler.isDuplicatePacket(packet, from: request.central.identifier) {
-                        if packet.chunkIndex == packet.totalChunks - 1 {
+                    if let duplicate = messageAssembler.duplicateDisposition(packet, from: request.central.identifier) {
+                        if duplicate == .acknowledge {
+                            print("[BLEPeripheral] Duplicate message, re-ACK:", packet.messageID)
                             do {
                                 try sendAcknowledgment(
                                     messageID: packet.messageID,

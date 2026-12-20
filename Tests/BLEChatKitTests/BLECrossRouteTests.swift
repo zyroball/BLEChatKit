@@ -339,4 +339,39 @@ final class BLECrossRouteTests: XCTestCase {
         XCTAssertTrue(cache.keys.isEmpty)
     }
 
+    func testDuplicateReplayAcknowledgesOnlyFinalChunkAcrossRoutes() throws {
+        let history = BLECompletedMessageHistory()
+        let initial = BLEMessageAssembler(completedHistory: history)
+        let alternate = BLEMessageAssembler(completedHistory: history)
+        let peer = UUID(), id = UUID()
+        let packets = try BLEMessagePacketBuilder.build(message: String(repeating: "A", count: 200_000),
+                                                        chunkSize: 488, messageID: id)
+        XCTAssertGreaterThan(packets.count, 400)
+        var delivered = 0
+        for packet in packets {
+            XCTAssertNil(initial.duplicateDisposition(packet, from: peer))
+            if initial.append(packet, from: peer) != nil {
+                initial.markMessageCompleted(messageID: id, from: peer)
+                delivered += 1
+            }
+        }
+        XCTAssertEqual(delivered, 1)
+        for assembler in [alternate, initial] {
+            // Each complete replay needs one response, including when the first
+            // re-ACK was itself lost. Partial prefixes must never enqueue ACKs.
+            for _ in 0..<2 {
+                let dispositions = packets.map { assembler.duplicateDisposition($0, from: peer) }
+                XCTAssertTrue(dispositions.dropLast().allSatisfy { $0 == .discard })
+                XCTAssertEqual(dispositions.last!, .acknowledge)
+                XCTAssertEqual(dispositions.filter { $0 == .acknowledge }.count, 1)
+                XCTAssertEqual(assembler.pendingMessageCount, 0)
+            }
+        }
+        let singleID = UUID()
+        initial.markMessageCompleted(messageID: singleID, from: peer)
+        let single = BLEMessagePacket(messageID: singleID, chunkIndex: 0, totalChunks: 1, payload: Data([1]))
+        XCTAssertEqual(alternate.duplicateDisposition(single, from: peer), .acknowledge)
+        XCTAssertNil(alternate.duplicateDisposition(single, from: UUID()))
+    }
+
 }

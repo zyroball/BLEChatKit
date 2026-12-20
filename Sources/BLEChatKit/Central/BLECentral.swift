@@ -1852,18 +1852,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 let packet = try BLEMessagePacket.decode(from: data)
                 
                 // 受信完了済みのメッセージは重複処理しない
-                if messageAssembler.isDuplicatePacket(packet, from: peripheral.identifier) {
-                    print(
-                        "[BLECentral] Duplicate message, re-ACK:",
-                        packet.messageID
-                    )
-
-                    // ACKが失われた可能性があるため再返信
-                     sendAcknowledgment(
-                         messageID: packet.messageID,
-                         to: peripheral.identifier
-                     )
-
+                if let duplicate = messageAssembler.duplicateDisposition(packet, from: peripheral.identifier) {
+                    if duplicate == .acknowledge {
+                        print("[BLECentral] Duplicate message, re-ACK:", packet.messageID)
+                        sendAcknowledgment(messageID: packet.messageID, to: peripheral.identifier)
+                    }
                     return
                 }
                 
