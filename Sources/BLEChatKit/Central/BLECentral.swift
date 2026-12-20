@@ -41,7 +41,8 @@ public final class BLECentral: NSObject
     private var failedMessageIDs: [UUID: Set<UUID>] = [:]
     private var invalidationTokens: [UUID: UUID] = [:]
     private var centralManager: CBCentralManager!
-    private var discoveredPeripherals:[UUID: CBPeripheral] = [:]
+    private var discoveredPeripherals = BLEDiscoveryCache<CBPeripheral>()
+    private var lastDiscoveryPrune: TimeInterval = 0
     private var writeTimeoutIDs: [UUID: UUID] = [:]
     private let acknowledgmentTimeout: TimeInterval = 30
     private var acknowledgmentTimeoutTasks:
@@ -94,8 +95,8 @@ public final class BLECentral: NSObject
 
     public func disconnectAllActivePeripherals() {
 
-        let activeDeviceIDs = discoveredPeripherals.compactMap {
-            deviceID, peripheral -> UUID? in
+        let activeDeviceIDs = discoveredPeripherals.keys.compactMap {
+            deviceID -> UUID? in
 
             let state = connection.state(for: deviceID)
 
@@ -130,6 +131,19 @@ public final class BLECentral: NSObject
         }
     }
 
+    private func isDiscoveryProtected(_ deviceID: UUID) -> Bool {
+        connection.state(for: deviceID) != .disconnected ||
+            disconnectingDevices.contains(deviceID) ||
+            discoveredPeripherals[deviceID].map { $0.state != .disconnected } == true
+    }
+
+    private func pruneDiscoveryCache(now: TimeInterval) {
+        let protected = Set(discoveredPeripherals.keys.filter { isDiscoveryProtected($0) })
+        let removed = discoveredPeripherals.prune(now: now, protected: protected)
+        for id in removed { recentAdvertisements.removeValue(forKey: id) }
+        lastDiscoveryPrune = now
+    }
+
     public func startScan()
     {
         guard centralManager.state == .poweredOn,
@@ -138,6 +152,7 @@ public final class BLECentral: NSObject
             return
         }
 
+        pruneDiscoveryCache(now: ProcessInfo.processInfo.systemUptime)
         centralManager.scanForPeripherals(
             withServices: [BLEUUID.service],
             options: [
@@ -150,27 +165,24 @@ public final class BLECentral: NSObject
     {
         recentAdvertisements.removeAll()
         centralManager.stopScan()
+        pruneDiscoveryCache(now: ProcessInfo.processInfo.systemUptime)
     }
     
     public func connect(to deviceID: UUID)
     {
         guard centralManager.state == .poweredOn,
-              let peripheral = discoveredPeripherals[deviceID]
-        else
-        {
-            return
-        }
-
-        guard connection.state(for: deviceID) == .disconnected
-        else
-        {
-            return
-        }
-
-        connection.updateState(for: peripheral,
-                               to: .connecting)
-        centralManager.connect(peripheral,
-                               options: nil)
+              connection.state(for: deviceID) == .disconnected,
+              !disconnectingDevices.contains(deviceID) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        pruneDiscoveryCache(now: now)
+        // A caller may retain a discovered device ID beyond the cache lifetime.
+        // Recover the radio object from CoreBluetooth for an explicit reconnect.
+        guard let peripheral = discoveredPeripherals[deviceID] ??
+                centralManager.retrievePeripherals(withIdentifiers: [deviceID]).first else { return }
+        discoveredPeripherals.record(peripheral, for: deviceID, now: now)
+        connection.updateState(for: peripheral, to: .connecting)
+        pruneDiscoveryCache(now: now)
+        centralManager.connect(peripheral, options: nil)
     }
 
     
@@ -902,6 +914,9 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             )
 
             cleanupAllConnections(error: error)
+            discoveredPeripherals.removeAll()
+            recentAdvertisements.removeAll()
+            lastDiscoveryPrune = 0
         }
 
         delegate?.centralDidUpdateState(state)
@@ -912,7 +927,15 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                advertisementData: [String: Any],
                                rssi RSSI: NSNumber)
     {
-        discoveredPeripherals[peripheral.identifier] = peripheral
+        guard central.state == .poweredOn else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let deviceID = peripheral.identifier
+        let isNew = discoveredPeripherals[deviceID] == nil
+        let cachedPeripheral = isDiscoveryProtected(deviceID) ? discoveredPeripherals[deviceID] ?? peripheral : peripheral
+        discoveredPeripherals.record(cachedPeripheral, for: deviceID, now: now)
+        if isNew || now - lastDiscoveryPrune >= 10 {
+            pruneDiscoveryCache(now: now)
+        }
 
         let advertisedName =
             advertisementData[CBAdvertisementDataLocalNameKey] as? String
@@ -924,7 +947,6 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         )
 
         if observesSignalStrength {
-            let now = ProcessInfo.processInfo.systemUptime
             let previous = recentAdvertisements[device.id]
             let advertisement = advertisementData as NSDictionary
             recentAdvertisements[device.id] = (advertisement, now)
@@ -944,6 +966,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                didConnect peripheral: CBPeripheral)
     {
         let deviceID = peripheral.identifier
+        guard discoveredPeripherals[deviceID] === peripheral else { return }
 
         // 再接続時に未完了メッセージが残っているか確認
         let queuedMessageIDs =
@@ -1008,7 +1031,9 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         error: Error?
     ) {
         let deviceID = peripheral.identifier
-        
+        guard discoveredPeripherals[deviceID] === peripheral else { return }
+        discoveredPeripherals.record(peripheral, for: deviceID, now: ProcessInfo.processInfo.systemUptime)
+
         // 接続失敗時は切断処理中の状態も解除
         disconnectingDevices.remove(deviceID)
 
@@ -1033,6 +1058,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             for: peripheral,
             error: connectionError
         )
+        pruneDiscoveryCache(now: ProcessInfo.processInfo.systemUptime)
     }
 
     public func centralManager(_ central: CBCentralManager,
@@ -1040,6 +1066,8 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                error: Error?)
     {
         let deviceID = peripheral.identifier
+        guard discoveredPeripherals[deviceID] === peripheral else { return }
+        discoveredPeripherals.record(peripheral, for: deviceID, now: ProcessInfo.processInfo.systemUptime)
 
         disconnectingDevices.remove(deviceID)
 
@@ -1082,6 +1110,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         }
 
         delegate?.centralDidDisconnect(deviceID: deviceID)
+        pruneDiscoveryCache(now: ProcessInfo.processInfo.systemUptime)
     }
     
     private func cleanupAllConnections(error: Error)
@@ -1910,5 +1939,52 @@ struct BLEServiceDiscoveryState {
 
     mutating func clear(for peer: UUID) {
         requests.removeValue(forKey: peer)
+    }
+}
+
+
+/// Retain active peers separately from the bounded idle discovery history.
+/// Expiry is checked on scan/connection activity, without a periodic timer.
+struct BLEDiscoveryCache<Value> {
+    private struct Entry {
+        let value: Value
+        let lastSeen: TimeInterval
+        let order: UInt64
+    }
+    private var entries: [UUID: Entry] = [:]
+    private var sequence: UInt64 = 0
+    private let idleLimit: Int
+    private let idleLifetime: TimeInterval
+
+    init(idleLimit: Int = 512, idleLifetime: TimeInterval = 300) {
+        self.idleLimit = idleLimit
+        self.idleLifetime = idleLifetime
+    }
+
+    var keys: [UUID] { Array(entries.keys) }
+    subscript(id: UUID) -> Value? { entries[id]?.value }
+
+    mutating func record(_ value: Value, for id: UUID, now: TimeInterval) {
+        sequence &+= 1
+        entries[id] = Entry(value: value, lastSeen: now, order: sequence)
+    }
+
+    @discardableResult
+    mutating func prune(now: TimeInterval, protected: Set<UUID>) -> [UUID] {
+        let idle = entries.filter { !protected.contains($0.key) }
+        let expired = idle.filter { now - $0.value.lastSeen >= idleLifetime }.map { $0.key }
+        let remaining = idle.filter { now - $0.value.lastSeen < idleLifetime }
+        let overflow = max(0, remaining.count - idleLimit)
+        let oldest = overflow > 0
+            ? remaining.sorted { $0.value.order < $1.value.order }.prefix(overflow).map { $0.key }
+            : []
+        let removed = expired + oldest
+        for id in removed { entries.removeValue(forKey: id) }
+        return removed
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+        sequence = 0
     }
 }

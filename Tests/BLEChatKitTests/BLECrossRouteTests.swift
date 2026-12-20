@@ -316,4 +316,27 @@ final class BLECrossRouteTests: XCTestCase {
         XCTAssertTrue(discovery.isCurrentInvalidation([current], for: peer, discoveringServices: true))
     }
 
+    func testDiscoveryCacheBoundsIdlePeersAndRetainsActivePeers() {
+        var cache = BLEDiscoveryCache<String>(idleLimit: 2, idleLifetime: 300)
+        let active = UUID(), oldest = UUID(), refreshed = UUID(), newest = UUID()
+        cache.record("active", for: active, now: 0)
+        cache.record("oldest", for: oldest, now: 1)
+        cache.record("refreshed", for: refreshed, now: 2)
+        cache.record("refreshed again", for: refreshed, now: 250)
+        cache.record("newest", for: newest, now: 250)
+        XCTAssertEqual(cache.prune(now: 250, protected: [active]), [oldest])
+        XCTAssertEqual(cache[active], "active")
+        XCTAssertEqual(cache[refreshed], "refreshed again")
+        XCTAssertEqual(cache[newest], "newest")
+        XCTAssertTrue(cache.prune(now: 549, protected: [active]).isEmpty)
+        XCTAssertEqual(Set(cache.prune(now: 550, protected: [active])), [refreshed, newest])
+        XCTAssertEqual(cache[active], "active")
+        XCTAssertEqual(cache.prune(now: 550, protected: []), [active])
+
+        cache.record("rediscovered", for: oldest, now: 551)
+        XCTAssertEqual(cache[oldest], "rediscovered")
+        cache.removeAll()
+        XCTAssertTrue(cache.keys.isEmpty)
+    }
+
 }
