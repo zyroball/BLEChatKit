@@ -13,20 +13,55 @@ BLEChatKit is a Swift Package for building Bluetooth Low Energy (BLE) communicat
 
 ## Message Delivery Semantics
 
-BLEChatKit currently uses different send completion
-semantics depending on the communication direction:
+For messages accepted by `BLEChatManager.send`, both directions report
+`onSendCompleted` when the sender receives a matching transport ACK.
+The receiver generates this ACK after reassembly and decoding. A Peripheral
+enqueue event only reports progress. Direct raw writes have no message ACK.
+If your workflow requires confirmation of storage, processing or user action,
+implement a separate application response.
 
-- **Central → Peripheral:** Send completion is reported
-  after an acknowledgment (ACK) is received from the
-  Peripheral.
-- **Peripheral → Central:** Send completion is reported
-  when all message packets have been enqueued for
-  notification delivery. This does not guarantee that
-  the Central has received or processed the message.
+| Sender | ACK wait per attempt | Timer starts after |
+| --- | ---: | --- |
+| Central | 30 s | Successful write response for the last chunk |
+| Peripheral | 15 s | CoreBluetooth accepts the last notification via `updateValue` |
 
-Applications requiring confirmed delivery in both
-directions should implement additional application-level
-acknowledgment handling.
+These are the existing compatibility defaults. Shortening the Central wait could
+trigger extra retransmissions, while lengthening the Peripheral wait would delay
+failure reporting. The two paths have different completion signals. Neither
+value is a measured optimum or an end-to-end delivery deadline.
+
+- If no ACK arrives and the route remains usable, retry the same ID and data up
+  to three times. Each attempt has its own wait. Four full waits total 120 s
+  or 60 s respectively, plus queueing, transfer and scheduling time. Disconnects
+  and transport errors may terminate a send sooner.
+- A matching late ACK can complete a still-pending send during a retry. After a
+  terminal callback the send is closed. Missing ACKs do not prove non-delivery.
+  Internal ACK packets have a separate queue budget and never produce their own
+  application send failure. A link failure can still fail other pending sends.
+- Partial messages expire after 30 s of inactivity. Completed IDs are retained
+  for up to 300 s of inactivity and 1,000 entries per manager. Each valid
+  duplicate refreshes its entry. Long transfers, eviction or restarts can
+  exceed this protection. Use a fresh UUID for new content. See
+  [send identity and delayed ACKs](Docs/SendIdentityCompatibility.md).
+
+## Security and trust boundaries
+
+Treat nearby devices, advertised names, RSSI, peer identifiers and incoming
+payloads as untrusted. A nearby device can advertise the same service or send
+unexpected messages. Discovery, Ready and transport ACKs do not authenticate
+a user or prove that the intended recipient processed a message.
+
+The message characteristic supports writes and notifications without requiring
+encrypted access in its configuration. BLEChatKit does not require pairing or
+provide application-layer encryption, authenticated message integrity or
+persistent replay protection. Any link protection depends on the platform and
+connection. Packet validation and duplicate suppression are transport features.
+
+Applications must authenticate peers, authorize actions and validate payload
+types, lengths and content before use. Protect sensitive data with an
+established authenticated encryption protocol and manage keys and replay
+protection at the application layer. Avoid sensitive data in advertisements
+and logs.
 
 ## Requirements
 

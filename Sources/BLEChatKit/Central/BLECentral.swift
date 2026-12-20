@@ -44,10 +44,8 @@ public final class BLECentral: NSObject
     private var discoveredPeripherals = BLEDiscoveryCache<CBPeripheral>()
     private var lastDiscoveryPrune: TimeInterval = 0
     private var writeTimeoutIDs: [UUID: UUID] = [:]
-    private let acknowledgmentTimeout: TimeInterval = 30
     private var acknowledgmentTimeoutTasks:
         [UUID: [UUID: Task<Void, Never>]] = [:]
-    private let maxAcknowledgmentRetryCount = 3
     // 通知購読の設定処理中
     private var subscribingNotificationDevices = Set<UUID>()
     private var subscribingCharacteristics: [UUID: CBCharacteristic] = [:]
@@ -389,7 +387,7 @@ public final class BLECentral: NSObject
             for: deviceID
         )
 
-        let timeout = acknowledgmentTimeout
+        let timeout = BLEAcknowledgmentPolicy.centralWait
         guard let generation = sendLedger.generation(wire: messageID, peer: deviceID) else { return }
 
         let task = Task { @MainActor [weak self] in
@@ -569,33 +567,26 @@ public func debugEnableNotification(for deviceID: UUID) {
             return
         }
 
-        // ACKパケットを生成
-        let ack = BLEAcknowledgmentPacket(
-            messageID: messageID
-        )
-
-        // 既存の送信キュー形式へ変換
-        let packet = BLEOutgoingPacketQueue.OutgoingPacket(
-            messageID: messageID,
-            data: ack.encode(),
-            isLastChunk: false,
-            isControl: true
-        )
-
-        guard outgoingPacketQueue.canEnqueueControl(messageID: messageID, for: deviceID) else { return }
-        // ACK自身はACK待機対象に登録しない
-        outgoingPacketQueue.enqueue(
-            [packet],
-            for: deviceID
-        )
-
+        guard enqueueAcknowledgment(messageID: messageID, to: deviceID) else { return }
         print("[BLECentral] ACK enqueued:", messageID)
-
-        // 既存の書き込み制御を利用
         sendNextPacket(to: deviceID)
     }
 
-    
+    // Control packets never reserve an application send or await another ACK.
+    func enqueueAcknowledgment(messageID: UUID, to deviceID: UUID) -> Bool {
+        guard outgoingPacketQueue.canEnqueueControl(messageID: messageID, for: deviceID) else {
+            return false
+        }
+        let packet = BLEOutgoingPacketQueue.OutgoingPacket(
+            messageID: messageID,
+            data: BLEAcknowledgmentPacket(messageID: messageID).encode(),
+            isLastChunk: false,
+            isControl: true
+        )
+        outgoingPacketQueue.enqueue([packet], for: deviceID)
+        return true
+    }
+
     public func sendChunked(_ message: String,
                             to deviceID: UUID,
                             messageID: UUID = UUID()) throws
@@ -912,7 +903,7 @@ public func debugEnableNotification(for deviceID: UUID) {
             return
         }
 
-        guard pending.retryCount < maxAcknowledgmentRetryCount else {
+        guard pending.retryCount < BLEAcknowledgmentPolicy.retryLimit else {
             print(
                 "[BLECentral] ACK retry limit reached:",
                 messageID

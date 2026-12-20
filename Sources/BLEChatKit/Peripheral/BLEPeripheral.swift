@@ -68,8 +68,6 @@ private var debugAcknowledgmentEnabled = true
     private var outgoingRetryPackets: [UUID: [UUID: [NotificationItem]]] = [:]
     // Central・messageIDごとの再送回数
     private var outgoingRetryCounts: [UUID: [UUID: Int]] = [:]
-    // ACK未着時の最大再送回数
-    private let maxOutgoingRetryCount = 3
     // Central・messageIDごとのACKタイムアウトタスク
     private var outgoingAcknowledgmentTimeoutTasks: [UUID: [UUID: DispatchWorkItem]] = [:]
     private let sendLoopGate = BLESendLoopGate()
@@ -983,19 +981,25 @@ guard debugAcknowledgmentEnabled else {
             throw BLETransportError.invalidMessage
         }
 
+        guard try enqueueAcknowledgment(messageID: messageID, to: centralID,
+                                         maximumLength: central.maximumUpdateValueLength) else { return }
+        sendNextNotification(to: centralID, characteristic: characteristic)
+    }
+
+    func enqueueAcknowledgment(messageID: UUID, to centralID: UUID, maximumLength: Int) throws -> Bool {
         let packet = BLEAcknowledgmentPacket(
             messageID: messageID
         )
 
         let data = packet.encode()
 
-        guard data.count <= central.maximumUpdateValueLength else {
+        guard data.count <= maximumLength else {
             throw BLETransportError.messageTooLarge
         }
 
         // ACK budget is independent of the data queue budget.
         let controls = (notificationQueues[centralID] ?? []).filter { $0.kind == .acknowledgment }
-        if controls.contains(where: { $0.messageID == messageID }) { return }
+        if controls.contains(where: { $0.messageID == messageID }) { return false }
         guard controls.count < 128,
               notificationQueues.values.reduce(0, { $0 + $1.filter { $0.kind == .acknowledgment }.count }) < 512 else {
             throw BLESendError.queueFull
@@ -1008,13 +1012,9 @@ guard debugAcknowledgmentEnabled else {
 
         notificationQueues[centralID, default: []].append(item)
         controlScheduler.didEnqueue(controls: 1, for: centralID)
-
-        sendNextNotification(
-            to: centralID,
-            characteristic: characteristic
-        )
+        return true
     }
-    
+
     private func cancelOutgoingAcknowledgmentTimeout(
         messageID: UUID,
         for centralID: UUID
@@ -1152,9 +1152,8 @@ guard debugAcknowledgmentEnabled else {
             default: [:]
         ][messageID] = task
 
-        // 暫定15秒でACKを監視
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 15,
+            deadline: .now() + BLEAcknowledgmentPolicy.peripheralWait,
             execute: task
         )
     }
@@ -1197,7 +1196,7 @@ guard debugAcknowledgmentEnabled else {
         // 再送データと現在の再送回数を確認
         guard outgoingRetryPackets[centralID]?[messageID] != nil,
               let currentCount = outgoingRetryCounts[centralID]?[messageID],
-              currentCount < maxOutgoingRetryCount
+              currentCount < BLEAcknowledgmentPolicy.retryLimit
         else {
             return nil
         }

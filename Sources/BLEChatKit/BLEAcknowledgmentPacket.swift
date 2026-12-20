@@ -7,6 +7,13 @@
 
 import Foundation
 
+/// Per-attempt ACK waits after the last chunk. Independent of ATT and queue timeouts.
+enum BLEAcknowledgmentPolicy {
+    static let centralWait: TimeInterval = 30
+    static let peripheralWait: TimeInterval = 15
+    static let retryLimit = 3
+}
+
 struct BLEAcknowledgmentPacket {
 
     let messageID: UUID
