@@ -6,8 +6,9 @@ final class BLEResidualIntegrationTests: XCTestCase {
     @MainActor
     private final class Events: BLEChatManagerDelegate {
         var events: [String] = []
+        var discoveries: [BLEDevice] = []
         func chatManagerDidUpdateBluetoothState(_ state: BLECentralState) {}
-        func chatManagerDidDiscover(_ device: BLEDevice) {}
+        func chatManagerDidDiscover(_ device: BLEDevice) { discoveries.append(device) }
         func chatManagerDidChangeConnectionState(deviceID: UUID, state: BLEConnectionState) {}
         func chatManagerDidBecomeReady(deviceID: UUID) { events.append("ready") }
         func chatManagerDidBecomeNotReady(deviceID: UUID) { events.append("notReady") }
@@ -201,4 +202,23 @@ final class BLEResidualIntegrationTests: XCTestCase {
         XCTAssertTrue(assembler.isMessageCompleted(messageID: keep, from: peer))
         XCTAssertFalse(assembler.isMessageCompleted(messageID: oldest, from: peer))
     }
+    func testDiscoveryDelegateRetainsNameRSSIAndRepeatedObservations() async {
+        await MainActor.run {
+            let central = BLECentral(offlineForTesting: true)
+            let peripheral = BLEPeripheral(offlineForTesting: true)
+            let manager = BLEChatManager(central: central, peripheral: peripheral)
+            let events = Events()
+            manager.delegate = events
+            let peer = UUID(), another = UUID()
+            let first = BLEDevice(id: peer, name: "Peer", rssi: -65)
+            let observations = [first, first,
+                                BLEDevice(id: peer, name: "Peer", rssi: -48),
+                                BLEDevice(id: peer, name: "Renamed", rssi: -48),
+                                BLEDevice(id: another, name: nil, rssi: -80)]
+            for device in observations { manager.centralDidDiscover(device) }
+            XCTAssertEqual(events.discoveries, observations)
+            XCTAssertTrue(manager.readyDeviceIDs.isEmpty)
+        }
+    }
+
 }

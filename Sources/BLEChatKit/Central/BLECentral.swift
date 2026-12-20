@@ -1814,6 +1814,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                            didUpdateValueFor characteristic: CBCharacteristic,
                            error: Error?)
     {
+#if DEBUG
         print(
             "[BLECentral] didUpdateValueFor:",
             characteristic.uuid,
@@ -1822,6 +1823,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             "error:",
             String(describing: error)
         )
+#else
+        if let error {
+            print("[BLECentral] Notification receive failed:", error)
+        }
+#endif
         
         guard error == nil,
               characteristic.uuid == BLEUUID.message,

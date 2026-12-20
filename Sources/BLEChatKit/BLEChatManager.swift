@@ -17,7 +17,6 @@ public final class BLEChatManager
 
     private let central: BLECentral
     private let peripheral: BLEPeripheral
-    private var centralDeviceIDs = Set<UUID>()
     private var readyCentralDeviceIDs = Set<UUID>()
     private var connectionStates: [UUID: BLEConnectionState] = [:]
     
@@ -308,7 +307,6 @@ extension BLEChatManager: BLECentralDelegate
                 )
             }
 
-            centralDeviceIDs.removeAll()
             readyCentralDeviceIDs.removeAll()
         }
 
@@ -336,7 +334,6 @@ extension BLEChatManager: BLECentralDelegate
     public func centralDidDiscover(
         _ device: BLEDevice
     ) {
-        centralDeviceIDs.insert(device.id)
 
         delegate?.chatManagerDidDiscover(device)
     }
@@ -443,7 +440,6 @@ extension BLEChatManager: BLEConnectionDelegate
             let wasReady = isReady(for: deviceID)
 
             readyCentralDeviceIDs.remove(deviceID)
-            centralDeviceIDs.remove(deviceID)
 
             if wasReady && !isReady(for: deviceID) {
                 delegate?.chatManagerDidBecomeNotReady(

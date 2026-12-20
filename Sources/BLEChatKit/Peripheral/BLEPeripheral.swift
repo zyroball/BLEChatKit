@@ -430,12 +430,14 @@ private var debugAcknowledgmentEnabled = true
     private func sendNextNotification(to centralID: UUID,
                                       characteristic: CBMutableCharacteristic)
     {
+#if DEBUG
         print(
                "[BLEPeripheral] sendNextNotification called:",
                centralID,
                "queue:",
                notificationQueues[centralID]?.count ?? 0
            )
+#endif
         guard let central = subscribedCentrals[centralID]
         else
         {
@@ -467,6 +469,7 @@ private var debugAcknowledgmentEnabled = true
             )
             
             guard success else {
+#if DEBUG
                 print(
                     "[BLEPeripheral] Backpressure detected:",
                     centralID
@@ -476,6 +479,7 @@ private var debugAcknowledgmentEnabled = true
                     "[BLEPeripheral] Remaining packets:",
                     notificationQueues[centralID]?.count ?? 0
                 )
+#endif
 
                 break
             }
@@ -785,10 +789,12 @@ private var debugAcknowledgmentEnabled = true
     
     private func startNotificationTimeout(for centralID: UUID)
     {
+#if DEBUG
         print(
                 "[BLEPeripheral] Starting notification timeout:",
                 centralID
             )
+#endif
         cancelNotificationTimeout(for: centralID)
 
         let timeoutID = UUID()
@@ -1281,12 +1287,14 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         // 未送信パケットが残っているCentralへ送信再開
         for centralID in Array(notificationQueues.keys) {
 
+#if DEBUG
             print(
                 "[BLEPeripheral] Resuming notifications:",
                 centralID,
                 "remaining:",
                 notificationQueues[centralID]?.count ?? 0
             )
+#endif
 
             sendNextNotification(
                 to: centralID,
