@@ -1,4 +1,5 @@
 import Foundation
+import CoreBluetooth
 import XCTest
 @testable import BLEChatKit
 
@@ -291,6 +292,28 @@ final class BLECrossRouteTests: XCTestCase {
             XCTAssertEqual(central.sendLedger.reservedBytes, 0)
             XCTAssertTrue(failed.isEmpty)
         }
+    }
+
+    func testOldServiceCallbacksCannotReplaceCurrentCharacteristicDiscovery() {
+        var discovery = BLEServiceDiscoveryState()
+        let peer = UUID(), other = UUID()
+        let old = CBMutableService(type: BLEUUID.service, primary: true)
+        let current = CBMutableService(type: BLEUUID.service, primary: true)
+        discovery.begin(old, for: peer)
+        discovery.begin(old, for: other)
+        discovery.clear(for: peer)
+        discovery.begin(current, for: peer)
+
+        XCTAssertFalse(discovery.acceptDiscovery(old, for: peer))
+        XCTAssertFalse(discovery.isCurrentInvalidation([old], for: peer, discoveringServices: false))
+        XCTAssertTrue(discovery.acceptDiscovery(current, for: peer))
+        XCTAssertFalse(discovery.acceptDiscovery(current, for: peer))
+        XCTAssertTrue(discovery.isCurrentInvalidation([current], for: peer, discoveringServices: false))
+        XCTAssertTrue(discovery.acceptDiscovery(old, for: other))
+        discovery.clear(for: peer)
+        XCTAssertFalse(discovery.acceptDiscovery(current, for: peer))
+        XCTAssertFalse(discovery.isCurrentInvalidation([current], for: peer, discoveringServices: false))
+        XCTAssertTrue(discovery.isCurrentInvalidation([current], for: peer, discoveringServices: true))
     }
 
 }

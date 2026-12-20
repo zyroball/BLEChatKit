@@ -84,6 +84,7 @@ private var debugAcknowledgmentEnabled = true
     private let maxNotificationQueueBytes = 2_097_152
 
     private var serviceRegistrationInProgress = false
+    private var registeringService: CBMutableService?
     private var cancelledServiceRegistrationPending = false
 
     private var serviceReady = false
@@ -221,6 +222,7 @@ private var debugAcknowledgmentEnabled = true
         )
 
         service.characteristics = [characteristic]
+        registeringService = service
 
         messageCharacteristic = characteristic
         serviceReady = false
@@ -1251,6 +1253,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
             resetAdvertisingRetry()
             serviceReady = false
             serviceRegistrationInProgress = false
+            registeringService = nil
             cancelledServiceRegistrationPending = false
             messageCharacteristic = nil
             isAdvertisingStartPending = false
@@ -1298,8 +1301,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
         for request in requests
         {
             
-            guard request.characteristic.uuid == BLEUUID.message,
-                  messageCharacteristic != nil,
+            guard serviceReady, request.characteristic === messageCharacteristic,
                   request.offset == 0,
                   let data = request.value
             else {
@@ -1418,10 +1420,11 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   didAdd service: CBService,
                                   error: Error?)
     {
-        guard service.uuid == BLEUUID.service else {
+        guard serviceRegistrationInProgress, registeringService === service else {
             return
         }
-        
+        registeringService = nil
+
         if cancelledServiceRegistrationPending {
 
             // 停止前のサービス登録完了通知を処理
@@ -1510,8 +1513,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   central: CBCentral,
                                   didSubscribeTo characteristic: CBCharacteristic)
     {
-        guard characteristic.uuid == BLEUUID.message,
-              messageCharacteristic != nil
+        guard serviceReady, characteristic === messageCharacteristic
         else
         {
             return
@@ -1533,8 +1535,7 @@ extension BLEPeripheral: @preconcurrency CBPeripheralManagerDelegate
                                   central: CBCentral,
                                   didUnsubscribeFrom characteristic: CBCharacteristic)
     {
-        guard characteristic.uuid == BLEUUID.message,
-              messageCharacteristic != nil
+        guard serviceReady, characteristic === messageCharacteristic
         else
         {
             return

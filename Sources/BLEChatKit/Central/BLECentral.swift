@@ -52,6 +52,7 @@ public final class BLECentral: NSObject
     private var subscribingCharacteristics: [UUID: CBCharacteristic] = [:]
     // サービス探索中のデバイス
     private var discoveringServiceDevices = Set<UUID>()
+    private var serviceDiscovery = BLEServiceDiscoveryState()
     // 探索中に追加のサービス変更が発生したデバイス
     private var pendingServiceRediscoveryDevices = Set<UUID>()
     // 切断処理中のデバイス
@@ -579,6 +580,7 @@ public func debugEnableNotification(for deviceID: UUID) {
 
         // サービス探索状態を解除
         discoveringServiceDevices.remove(deviceID)
+        serviceDiscovery.clear(for: deviceID)
 
         // 再探索待ち状態を解除
         pendingServiceRediscoveryDevices.remove(deviceID)
@@ -1169,16 +1171,18 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             )
         }
 
-        // BLEChatKitのサービスが無効化された場合のみ処理
-        guard invalidatedServices.contains(where: {
-            $0.uuid == BLEUUID.service
-        }) else {
+        guard discoveredPeripherals[deviceID] === peripheral,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(deviceID) else { return }
+        let wasDiscovering = discoveringServiceDevices.contains(deviceID)
+        guard serviceDiscovery.isCurrentInvalidation(invalidatedServices, for: deviceID,
+                                                      discoveringServices: wasDiscovering) else {
             return
         }
 
         // Detach internal state first, publish NotReady, then emit terminal callbacks.
-        let wasDiscovering = discoveringServiceDevices.contains(deviceID)
         let failed = detachPendingMessages(for: deviceID)
+        messageAssembler.resetPendingMessages(for: deviceID)
         let token = UUID()
         invalidationTokens[deviceID] = token
         if wasDiscovering {
@@ -1241,7 +1245,9 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
         let deviceID = peripheral.identifier
 
-        guard messageCharacteristics[deviceID] === characteristic,
+        guard discoveredPeripherals[deviceID] === peripheral,
+              peripheral.state == .connected,
+              messageCharacteristics[deviceID] === characteristic,
               !disconnectingDevices.contains(deviceID),
               writingDevices.contains(deviceID),
               let packet = outgoingPacketQueue.peek(for: deviceID)
@@ -1374,8 +1380,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
     {
         let deviceID = peripheral.identifier
 
-        // サービス探索完了
-        discoveringServiceDevices.remove(deviceID)
+        // Ignore callbacks from disconnected or superseded discovery requests.
+        guard discoveredPeripherals[deviceID] === peripheral,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(deviceID),
+              discoveringServiceDevices.remove(deviceID) != nil else { return }
 
         // 探索中にサービス変更が発生していた場合
         if pendingServiceRediscoveryDevices.remove(deviceID) != nil {
@@ -1431,9 +1440,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             )
         }
         
-        guard services.contains(where: {
-            $0.uuid == BLEUUID.service
-        }) else {
+        guard let service = services.first(where: { $0.uuid == BLEUUID.service }) else {
             print("[BLECentral] BLEChatKit service not found:", deviceID)
 
             let serviceError = NSError(
@@ -1454,22 +1461,22 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             return
         }
         
-        for service in services
-        where service.uuid == BLEUUID.service
-        {
-            peripheral.discoverCharacteristics([BLEUUID.message],
-                                               for: service)
-        }
+        serviceDiscovery.begin(service, for: deviceID)
+        peripheral.discoverCharacteristics([BLEUUID.message], for: service)
     }
 
     public func peripheral(_ peripheral: CBPeripheral,
                            didDiscoverCharacteristicsFor service: CBService,
                            error: Error?)
     {
+        let deviceID = peripheral.identifier
+        guard discoveredPeripherals[deviceID] === peripheral,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(deviceID),
+              serviceDiscovery.acceptDiscovery(service, for: deviceID) else { return }
         guard error == nil,
               let characteristics = service.characteristics
         else {
-            let deviceID = peripheral.identifier
 
             print(
                 "[BLECentral] Characteristic discovery failed:",
@@ -1492,7 +1499,6 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             return
         }
 
-        let deviceID = peripheral.identifier
         guard characteristics.contains(where: {
             $0.uuid == BLEUUID.message
         }) else {
@@ -1626,10 +1632,13 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         print("[BLECentral] Is notifying:", characteristic.isNotifying)
         
         // 対象Characteristic以外は処理しない
-        guard characteristic.uuid == BLEUUID.message else {
+        guard characteristic.uuid == BLEUUID.message,
+              discoveredPeripherals[deviceID] === peripheral,
+              peripheral.state == .connected,
+              !disconnectingDevices.contains(deviceID) else {
             return
         }
-        
+
         guard let currentCharacteristic = messageCharacteristics[deviceID],
               currentCharacteristic === characteristic
         else {
@@ -1637,33 +1646,6 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 "[BLECentral] Ignoring stale notification callback:",
                 deviceID
             )
-            
-            if let subscribingCharacteristic = subscribingCharacteristics[deviceID],
-               subscribingCharacteristic === characteristic {
-                
-                subscribingCharacteristics.removeValue(forKey: deviceID)
-                subscribingNotificationDevices.remove(deviceID)
-                
-                // 新しいCharacteristicが存在する場合は購読を開始
-                if let currentCharacteristic = messageCharacteristics[deviceID],
-                   !currentCharacteristic.isNotifying,
-                   peripheral.state == .connected {
-                    
-                    subscribingNotificationDevices.insert(deviceID)
-                    
-                    subscribingCharacteristics[deviceID] = currentCharacteristic
-                    
-                    print(
-                        "[BLECentral] Resubscribing to current characteristic:",
-                        deviceID
-                    )
-                    
-                    peripheral.setNotifyValue(
-                        true,
-                        for: currentCharacteristic
-                    )
-                }
-            }
             
             return
         }
@@ -1814,6 +1796,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         
         guard error == nil,
               characteristic.uuid == BLEUUID.message,
+              discoveredPeripherals[peripheral.identifier] === peripheral,
               messageCharacteristics[peripheral.identifier] === characteristic,
               peripheral.state == .connected,
               !disconnectingDevices.contains(peripheral.identifier),
@@ -1893,5 +1876,39 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         {
             print("BLE message decode error: \(error)")
         }
+    }
+}
+
+
+/// The service object, rather than its UUID, identifies a characteristic
+/// discovery request. Keep the accepted service until it is invalidated.
+struct BLEServiceDiscoveryState {
+    private struct Request {
+        let service: CBService
+        var awaitingCharacteristics: Bool
+    }
+    private var requests: [UUID: Request] = [:]
+
+    mutating func begin(_ service: CBService, for peer: UUID) {
+        requests[peer] = Request(service: service, awaitingCharacteristics: true)
+    }
+
+    mutating func acceptDiscovery(_ service: CBService, for peer: UUID) -> Bool {
+        guard let request = requests[peer], request.service === service,
+              request.awaitingCharacteristics else { return false }
+        requests[peer]?.awaitingCharacteristics = false
+        return true
+    }
+
+    func isCurrentInvalidation(_ services: [CBService], for peer: UUID,
+                               discoveringServices: Bool) -> Bool {
+        if let request = requests[peer] {
+            return services.contains { $0 === request.service }
+        }
+        return discoveringServices && services.contains { $0.uuid == BLEUUID.service }
+    }
+
+    mutating func clear(for peer: UUID) {
+        requests.removeValue(forKey: peer)
     }
 }
