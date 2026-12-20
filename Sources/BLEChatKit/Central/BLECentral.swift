@@ -93,7 +93,99 @@ public final class BLECentral: NSObject
         super.init()
     }
 
+    private var recovery = BLEGATTRecovery()
+    private var recoveryTimers: [UUID: DispatchWorkItem] = [:]
+    private var recoveryClock: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func cancelAllPreparations() {
+        for timer in recoveryTimers.values { timer.cancel() }
+        recoveryTimers.removeAll()
+        recovery.cancelAll()
+    }
+
+    private func endPreparation(_ id: UUID) {
+        recoveryTimers.removeValue(forKey: id)?.cancel()
+        recovery.cancel(id)
+    }
+
+    @discardableResult
+    private func prepare(_ id: UUID, _ stage: BLEGATTRecovery.Stage) -> Bool {
+        let now = recoveryClock
+        guard let step = recovery.advance(id, to: stage, now: now) else { return false }
+        recoveryTimers.removeValue(forKey: id)?.cancel()
+        let timer = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.preparationDeadline(id, token: step.token)
+            }
+        }
+        recoveryTimers[id] = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, step.due - now), execute: timer)
+#if DEBUG
+        print("[GATT] stage=\(stage) attempt=\(step.attempt) elapsed=\(Int(now - step.started))s")
+#endif
+        return true
+    }
+
+    private func finishRecoveryFailure(_ id: UUID) {
+        guard recovery.steps[id] != nil else { return }
+#if DEBUG
+        print("[GATT] recovery exhausted")
+#endif
+        endPreparation(id)
+        let error = NSError(domain: "BLEChatKit", code: 1013,
+                            userInfo: [NSLocalizedDescriptionKey: "GATT preparation could not recover."])
+        connection.delegate?.connectionDidFail(deviceID: id, error: error)
+    }
+
+    private func preparationDeadline(_ id: UUID, token: UUID) {
+        guard let step = recovery.current(id, token: token) else { return }
+        guard centralManager.state == .poweredOn else { endPreparation(id); return }
+        switch step.stage {
+        case .cancelling:
+            // A missing disconnect callback never authorizes a second live link.
+            finishRecoveryFailure(id)
+        case .backoff:
+            guard connection.state(for: id) == .disconnected,
+                  prepare(id, .reconnect),
+                  let peripheral = discoveredPeripherals[id] ??
+                    centralManager.retrievePeripherals(withIdentifiers: [id]).first else {
+                finishRecoveryFailure(id)
+                return
+            }
+            beginConnection(peripheral)
+        default:
+            let error = NSError(domain: "BLEChatKit", code: 1014,
+                                userInfo: [NSLocalizedDescriptionKey: "GATT preparation timed out."])
+            failPreparation(id, error: error)
+        }
+    }
+
+    private func failPreparation(_ id: UUID, error: Error) {
+        guard let peripheral = discoveredPeripherals[id],
+              centralManager.state == .poweredOn,
+              !disconnectingDevices.contains(id),
+              prepare(id, .cancelling) else { return }
+#if DEBUG
+        print("[GATT] failure code=\((error as NSError).code)")
+#endif
+        disconnectingDevices.insert(id)
+        messageAssembler.resetPendingMessages(for: id)
+        failPendingMessages(for: id, error: error) {
+            centralManager.cancelPeripheralConnection(peripheral)
+            connection.updateState(for: peripheral, to: .disconnecting)
+            delegate?.centralDidBecomeNotReady(deviceID: id)
+        }
+    }
+
+    /// Called only after CoreBluetooth has terminated the old link or connect request.
+    private func scheduleRecovery(_ id: UUID) {
+        discoveredPeripherals.remove(id)
+        recentAdvertisements.removeValue(forKey: id)
+        if !prepare(id, .backoff) { finishRecoveryFailure(id) }
+    }
+
     public func disconnectAllActivePeripherals() {
+        cancelAllPreparations()
 
         let activeDeviceIDs = discoveredPeripherals.keys.compactMap {
             deviceID -> UUID? in
@@ -170,7 +262,8 @@ public final class BLECentral: NSObject
     
     public func connect(to deviceID: UUID)
     {
-        guard centralManager.state == .poweredOn,
+        guard recovery.steps[deviceID] == nil,
+              centralManager.state == .poweredOn,
               connection.state(for: deviceID) == .disconnected,
               !disconnectingDevices.contains(deviceID) else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -179,15 +272,23 @@ public final class BLECentral: NSObject
         // Recover the radio object from CoreBluetooth for an explicit reconnect.
         guard let peripheral = discoveredPeripherals[deviceID] ??
                 centralManager.retrievePeripherals(withIdentifiers: [deviceID]).first else { return }
+        beginConnection(peripheral)
+    }
+
+    private func beginConnection(_ peripheral: CBPeripheral) {
+        let deviceID = peripheral.identifier
+        let now = recoveryClock
         discoveredPeripherals.record(peripheral, for: deviceID, now: now)
+        // Issue the request before a synchronous state observer can cancel it.
+        centralManager.connect(peripheral, options: nil)
         connection.updateState(for: peripheral, to: .connecting)
         pruneDiscoveryCache(now: now)
-        centralManager.connect(peripheral, options: nil)
     }
 
     
     public func disconnect(from deviceID: UUID)
     {
+        endPreparation(deviceID)
         print("[BLECentral] Explicit disconnect requested:", deviceID)
         guard let peripheral = discoveredPeripherals[deviceID]
         else {
@@ -913,6 +1014,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                 ]
             )
 
+            cancelAllPreparations()
             cleanupAllConnections(error: error)
             discoveredPeripherals.removeAll()
             recentAdvertisements.removeAll()
@@ -966,7 +1068,9 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                didConnect peripheral: CBPeripheral)
     {
         let deviceID = peripheral.identifier
-        guard discoveredPeripherals[deviceID] === peripheral else { return }
+        guard discoveredPeripherals[deviceID] === peripheral,
+              connection.state(for: deviceID) == .connecting,
+              !disconnectingDevices.contains(deviceID) else { return }
 
         // 再接続時に未完了メッセージが残っているか確認
         let queuedMessageIDs =
@@ -997,8 +1101,8 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             // 未完了メッセージがなければ通常の初期化
             cleanupConnection(for: deviceID)
         }
-        // 切断処理中の状態を解除
-        disconnectingDevices.remove(deviceID)
+        guard connection.state(for: deviceID) == .connecting,
+              !disconnectingDevices.contains(deviceID) else { return }
 
         // PeripheralのDelegateを設定
         peripheral.delegate = self
@@ -1009,6 +1113,8 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             to: .connected
         )
 
+        guard connection.state(for: deviceID) == .connected,
+              prepare(deviceID, .services) else { return }
         // サービス探索中として登録
         discoveringServiceDevices.insert(deviceID)
 
@@ -1031,7 +1137,17 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         error: Error?
     ) {
         let deviceID = peripheral.identifier
-        guard discoveredPeripherals[deviceID] === peripheral else { return }
+        guard discoveredPeripherals[deviceID] === peripheral,
+              connection.state(for: deviceID) == .connecting ||
+              connection.state(for: deviceID) == .disconnecting else { return }
+        if let step = recovery.steps[deviceID],
+           step.stage == .reconnect || step.stage == .cancelling {
+            disconnectingDevices.remove(deviceID)
+            cleanupConnection(for: deviceID)
+            connection.updateState(for: peripheral, to: .disconnected)
+            if recovery.steps[deviceID]?.token == step.token { scheduleRecovery(deviceID) }
+            return
+        }
         discoveredPeripherals.record(peripheral, for: deviceID, now: ProcessInfo.processInfo.systemUptime)
 
         // 接続失敗時は切断処理中の状態も解除
@@ -1066,7 +1182,13 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                error: Error?)
     {
         let deviceID = peripheral.identifier
-        guard discoveredPeripherals[deviceID] === peripheral else { return }
+        guard discoveredPeripherals[deviceID] === peripheral,
+              connection.state(for: deviceID) != .disconnected,
+              peripheral.state == .disconnected else { return }
+        let cancelled = recovery.steps[deviceID]?.stage == .cancelling ||
+            recovery.steps[deviceID]?.stage == .reconnect
+        let token = recovery.steps[deviceID]?.token
+        if !cancelled { endPreparation(deviceID) }
         discoveredPeripherals.record(peripheral, for: deviceID, now: ProcessInfo.processInfo.systemUptime)
 
         disconnectingDevices.remove(deviceID)
@@ -1096,8 +1218,11 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             delegate?.centralDidFailToSend(messageID: failure.messageID, to: failure.peer, error: disconnectError)
         }
 
+        if cancelled, recovery.steps[deviceID]?.token == token {
+            scheduleRecovery(deviceID)
+        }
         // 実際の切断エラーがある場合のみ通知
-        if let error {
+        if !cancelled, let error {
             print(
                 "[BLECentral] Disconnect error:",
                 error.localizedDescription
@@ -1209,6 +1334,8 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             return
         }
 
+        // Coalesce repeated changes without extending an outstanding service deadline.
+        guard wasDiscovering || prepare(deviceID, .services) else { return }
         // Detach internal state first, publish NotReady, then emit terminal callbacks.
         let failed = detachPendingMessages(for: deviceID)
         messageAssembler.resetPendingMessages(for: deviceID)
@@ -1413,6 +1540,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         guard discoveredPeripherals[deviceID] === peripheral,
               peripheral.state == .connected,
               !disconnectingDevices.contains(deviceID),
+              recovery.steps[deviceID]?.stage == .services,
               discoveringServiceDevices.remove(deviceID) != nil else { return }
 
         // 探索中にサービス変更が発生していた場合
@@ -1450,9 +1578,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(for: deviceID, error: discoveryError) {
-                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
-            }
+            failPreparation(deviceID, error: discoveryError)
 
             return
         }
@@ -1481,15 +1607,12 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(for: deviceID, error: serviceError) {
-                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
-            }
-            
-            disconnect(from: deviceID)
+            failPreparation(deviceID, error: serviceError)
 
             return
         }
         
+        guard prepare(deviceID, .characteristics) else { return }
         serviceDiscovery.begin(service, for: deviceID)
         peripheral.discoverCharacteristics([BLEUUID.message], for: service)
     }
@@ -1502,6 +1625,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
         guard discoveredPeripherals[deviceID] === peripheral,
               peripheral.state == .connected,
               !disconnectingDevices.contains(deviceID),
+              recovery.steps[deviceID]?.stage == .characteristics,
               serviceDiscovery.acceptDiscovery(service, for: deviceID) else { return }
         guard error == nil,
               let characteristics = service.characteristics
@@ -1521,9 +1645,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(for: deviceID, error: discoveryError) {
-                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
-            }
+            failPreparation(deviceID, error: discoveryError)
 
             return
         }
@@ -1542,9 +1664,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                 ]
             )
 
-            failPendingMessages(for: deviceID, error: characteristicError) {
-                delegate?.centralDidBecomeNotReady(deviceID: deviceID)
-            }
+            failPreparation(deviceID, error: characteristicError)
 
             return
         }
@@ -1569,12 +1689,11 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
                     ]
                 )
 
-                failPendingMessages(for: deviceID, error: propertyError) {
-                    delegate?.centralDidBecomeNotReady(deviceID: deviceID)
-                }
+                failPreparation(deviceID, error: propertyError)
 
                 return
             }
+            guard prepare(deviceID, .subscribe) else { return }
             // 現在のCharacteristicを記録
             messageCharacteristics[deviceID] = characteristic
 
@@ -1623,6 +1742,7 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
 
                 if peripheral.state == .connected,
                    !disconnectingDevices.contains(deviceID) {
+                    endPreparation(deviceID)
                     delegate?.centralDidBecomeReady(deviceID: deviceID)
                 } else {
                     print(
@@ -1688,6 +1808,15 @@ extension BLECentral: @preconcurrency CBPeripheralDelegate
             subscribingNotificationDevices.remove(deviceID)
         }
 
+        if recovery.steps[deviceID]?.stage == .subscribe {
+            guard error == nil, characteristic.isNotifying else {
+                failPreparation(deviceID, error: error ?? NSError(
+                    domain: "BLEChatKit", code: 1012,
+                    userInfo: [NSLocalizedDescriptionKey: "BLEChatKit notification was disabled."]))
+                return
+            }
+            endPreparation(deviceID)
+        }
         guard handleNotificationState(for: deviceID,
                                       isNotifying: characteristic.isNotifying,
                                       error: error) else { return }
@@ -1981,6 +2110,8 @@ struct BLEDiscoveryCache<Value> {
         for id in removed { entries.removeValue(forKey: id) }
         return removed
     }
+
+    mutating func remove(_ id: UUID) { entries.removeValue(forKey: id) }
 
     mutating func removeAll() {
         entries.removeAll()
