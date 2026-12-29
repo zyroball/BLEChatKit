@@ -164,5 +164,9 @@ A successful link transitions to the existing GATT preparation recovery;
 its internal bounded retry policy is unchanged. Applications own new
 connection requests and should wait for the Central disconnected state delegate
 before retrying (the aggregate connectionState may still show connected via the
-Peripheral route). CoreBluetooth callbacks do not carry attempt tokens; cached
+Peripheral route). Initial connection terminal errors are delivered before the
+Central disconnected state, so a synchronous retry from that state cannot
+receive the old attempt's error afterward. If termination is observed at or
+after the deadline before the timer runs, the Central reports disconnecting,
+then the timeout, then disconnected without another radio cancel request. CoreBluetooth callbacks do not carry attempt tokens; cached
 object identity and physical state are checked before accepting termination.
