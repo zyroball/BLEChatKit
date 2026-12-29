@@ -146,3 +146,20 @@ chatManagerDidFail (BLEChatKit 1013). Pending sends on the affected route fail
 once and are not automatically resubmitted. Ready indicates transport readiness
 only. No OS cache is forcibly cleared, and CoreBluetooth may return cached
 objects again. Recovery is best effort and does not guarantee delivery.
+
+### Initial Central connection timeout
+
+Each explicit `connect(to:)` request has a 10 s deadline from submission
+until the Central observes `didConnect`. At or after the deadline the
+attempt fails with NSError domain `BLEChatKit`, code `1016`, and
+`userInfo["BLEChatKitDeviceID"]` (the peer UUID string), via
+`chatManagerDidFail`. A timed-out request is cancelled, not retried.
+If the link is still unconfirmed after 5 more seconds, it remains
+disconnecting; another request is blocked until CoreBluetooth confirms
+termination or Bluetooth becomes unavailable. Late success never starts
+GATT discovery. Explicit cancellation/stop invalidates the deadline without
+reporting an initial timeout. Timers are per peer and run on the main queue;
+callbacks and timers may be delayed while the app is suspended or busy.
+A successful link transitions to the existing GATT preparation recovery;
+its internal bounded retry policy is unchanged. Applications own new
+connection requests and should wait for the disconnected state before retrying.
