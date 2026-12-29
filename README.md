@@ -162,4 +162,7 @@ reporting an initial timeout. Timers are per peer and run on the main queue;
 callbacks and timers may be delayed while the app is suspended or busy.
 A successful link transitions to the existing GATT preparation recovery;
 its internal bounded retry policy is unchanged. Applications own new
-connection requests and should wait for the disconnected state before retrying.
+connection requests and should wait for the Central disconnected state delegate
+before retrying (the aggregate connectionState may still show connected via the
+Peripheral route). CoreBluetooth callbacks do not carry attempt tokens; cached
+object identity and physical state are checked before accepting termination.
