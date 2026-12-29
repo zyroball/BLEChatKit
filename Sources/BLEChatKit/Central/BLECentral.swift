@@ -119,6 +119,16 @@ public final class BLECentral: NSObject
         }
     }
 
+    private func applicationDisconnectError() -> NSError {
+        NSError(domain: "BLEChatKit", code: 1003,
+                userInfo: [NSLocalizedDescriptionKey: "BLE connection was disconnected by the application."])
+    }
+
+    private func connectionFailureError(_ error: Error?) -> Error {
+        error ?? NSError(domain: "BLEChatKit", code: 1004,
+                         userInfo: [NSLocalizedDescriptionKey: "BLE connection failed before sending completed."])
+    }
+
     private func initialTimeoutError(_ id: UUID) -> NSError {
         NSError(domain: "BLEChatKit", code: 1016,
                 userInfo: [NSLocalizedDescriptionKey: "Initial BLE connection timed out.",
@@ -155,6 +165,9 @@ public final class BLECentral: NSObject
                                          didDisconnect: Bool) -> Bool {
         let id = peripheral.identifier
         guard initialConnections.steps[id] != nil else { return false }
+        // Radio shutdown supersedes any outstanding initial timeout, even if
+        // its state-update callback has not yet been delivered.
+        if centralManager.state != .poweredOn { initialConnections.cancel(id) }
         // Ignore terminal callbacks that cannot describe the current physical state.
         guard peripheral.state == .disconnected,
               let completion = initialConnections.finish(id, now: recoveryClock) else { return true }
@@ -165,13 +178,10 @@ public final class BLECentral: NSObject
         let failure: Error?
         switch completion {
         case .timedOut: failure = initialTimeoutError(id)
-        case .failed:
-            failure = error ?? NSError(domain: "BLEChatKit", code: 1004,
-                                       userInfo: [NSLocalizedDescriptionKey: "BLE connection failed before sending completed."])
+        case .failed: failure = connectionFailureError(error)
         case .cancelled: failure = nil
         }
-        let sendError = failure ?? NSError(domain: "BLEChatKit", code: 1003,
-                                          userInfo: [NSLocalizedDescriptionKey: "BLE connection was disconnected by the application."])
+        let sendError = failure ?? applicationDisconnectError()
         failPendingMessages(for: id, error: sendError) {
             connection.updateState(for: peripheral, to: .disconnected)
         }
@@ -406,14 +416,7 @@ public final class BLECentral: NSObject
         disconnectingDevices.insert(deviceID)
 
         // 明示的な切断によって未完了となった送信を通知
-        let disconnectError = NSError(
-            domain: "BLEChatKit",
-            code: 1003,
-            userInfo: [
-                NSLocalizedDescriptionKey:
-                    "BLE connection was disconnected by the application."
-            ]
-        )
+        let disconnectError = applicationDisconnectError()
         
 #if DEBUG
         print(
@@ -1195,6 +1198,11 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         let deviceID = peripheral.identifier
         guard discoveredPeripherals[deviceID] === peripheral else { return }
         if let step = initialConnections.steps[deviceID] {
+            guard central.state == .poweredOn else {
+                initialConnections.cancel(deviceID)
+                cancelInitialTimer(deviceID)
+                return
+            }
             guard peripheral.state == .connected else { return }
             switch initialConnections.connected(deviceID, now: recoveryClock) {
             case .accept:
@@ -1298,14 +1306,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         disconnectingDevices.remove(deviceID)
 
         // 接続失敗時のエラーを用意
-        let connectionError = error ?? NSError(
-            domain: "BLEChatKit",
-            code: 1004,
-            userInfo: [
-                NSLocalizedDescriptionKey:
-                    "BLE connection failed before sending completed."
-            ]
-        )
+        let connectionError = connectionFailureError(error)
 
         // 未送信メッセージを失敗通知して通信状態を解放
         failPendingMessages(
