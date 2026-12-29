@@ -94,6 +94,94 @@ public final class BLECentral: NSObject
     private var recovery = BLEGATTRecovery()
     private var recoveryTimers: [UUID: DispatchWorkItem] = [:]
     private var recoveryClock: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var initialConnections = BLEInitialConnectionAttempts()
+    private var initialConnectionTimers: [UUID: DispatchWorkItem] = [:]
+
+    private func scheduleConnectionDeadline(_ due: TimeInterval,
+                                            action: @escaping @MainActor @Sendable () -> Void) -> DispatchWorkItem {
+        let timer = DispatchWorkItem {
+            MainActor.assumeIsolated { action() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due - recoveryClock), execute: timer)
+        return timer
+    }
+
+    private func cancelInitialTimer(_ id: UUID) {
+        initialConnectionTimers.removeValue(forKey: id)?.cancel()
+    }
+
+    private func scheduleInitialDeadline(_ id: UUID, step: BLEInitialConnectionAttempts.Step) {
+        cancelInitialTimer(id)
+        guard let due = step.due else { return }
+        let token = step.token
+        initialConnectionTimers[id] = scheduleConnectionDeadline(due) { [weak self] in
+            self?.initialConnectionDeadline(id, token: token)
+        }
+    }
+
+    private func initialTimeoutError(_ id: UUID) -> NSError {
+        NSError(domain: "BLEChatKit", code: 1016,
+                userInfo: [NSLocalizedDescriptionKey: "Initial BLE connection timed out.",
+                           "BLEChatKitDeviceID": id.uuidString])
+    }
+
+    private func initialConnectionDeadline(_ id: UUID, token: UUID) {
+        guard let step = initialConnections.current(id, token: token),
+              let due = step.due, centralManager.state == .poweredOn else { return }
+        let now = recoveryClock
+        guard now >= due else { scheduleInitialDeadline(id, step: step); return }
+        if let cancellation = initialConnections.timeout(id, token: token, now: now) {
+            scheduleInitialDeadline(id, step: cancellation)
+            let error = initialTimeoutError(id)
+            disconnectingDevices.insert(id)
+            messageAssembler.resetPendingMessages(for: id)
+            failPendingMessages(for: id, error: error) {
+                if let peripheral = discoveredPeripherals[id] {
+                    centralManager.cancelPeripheralConnection(peripheral)
+                    connection.updateState(for: peripheral, to: .disconnecting)
+                }
+            }
+            connection.delegate?.connectionDidFail(deviceID: id, error: error)
+        } else if initialConnections.expireCancellation(id, token: token, now: now) {
+            cancelInitialTimer(id)
+            // No callback does not prove that the request or link has ended.
+#if DEBUG
+            print("[BLECentral] Initial connection cancellation unconfirmed:", id)
+#endif
+        }
+    }
+
+    private func finishInitialConnection(_ peripheral: CBPeripheral, error: Error?,
+                                         didDisconnect: Bool) -> Bool {
+        let id = peripheral.identifier
+        guard initialConnections.steps[id] != nil else { return false }
+        // Ignore terminal callbacks that cannot describe the current physical state.
+        guard peripheral.state == .disconnected,
+              let completion = initialConnections.finish(id, now: recoveryClock) else { return true }
+        cancelInitialTimer(id)
+        disconnectingDevices.remove(id)
+        discoveredPeripherals.record(peripheral, for: id, now: recoveryClock)
+        messageAssembler.resetPendingMessages(for: id)
+        let failure: Error?
+        switch completion {
+        case .timedOut: failure = initialTimeoutError(id)
+        case .failed:
+            failure = error ?? NSError(domain: "BLEChatKit", code: 1004,
+                                       userInfo: [NSLocalizedDescriptionKey: "BLE connection failed before sending completed."])
+        case .cancelled: failure = nil
+        }
+        let sendError = failure ?? NSError(domain: "BLEChatKit", code: 1003,
+                                          userInfo: [NSLocalizedDescriptionKey: "BLE connection was disconnected by the application."])
+        failPendingMessages(for: id, error: sendError) {
+            connection.updateState(for: peripheral, to: .disconnected)
+        }
+        if let failure {
+            connection.delegate?.connectionDidFail(deviceID: id, error: failure)
+        }
+        if didDisconnect { delegate?.centralDidDisconnect(deviceID: id) }
+        pruneDiscoveryCache(now: recoveryClock)
+        return true
+    }
 
     private func cancelAllPreparations() {
         for timer in recoveryTimers.values { timer.cancel() }
@@ -111,13 +199,10 @@ public final class BLECentral: NSObject
         let now = recoveryClock
         guard let step = recovery.advance(id, to: stage, now: now) else { return false }
         recoveryTimers.removeValue(forKey: id)?.cancel()
-        let timer = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                self?.preparationDeadline(id, token: step.token)
-            }
+        let token = step.token
+        recoveryTimers[id] = scheduleConnectionDeadline(step.due) { [weak self] in
+            self?.preparationDeadline(id, token: token)
         }
-        recoveryTimers[id] = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, step.due - now), execute: timer)
 #if DEBUG
         print("[GATT] stage=\(stage) attempt=\(step.attempt) elapsed=\(Int(now - step.started))s")
 #endif
@@ -184,6 +269,11 @@ public final class BLECentral: NSObject
 
     public func disconnectAllActivePeripherals() {
         cancelAllPreparations()
+        // Unconfirmed cancellations still protect the peer, but need no timer after stop.
+        for id in Array(initialConnections.steps.keys) where initialConnections.steps[id]?.phase != .connecting {
+            initialConnections.cancel(id)
+            cancelInitialTimer(id)
+        }
 
         let activeDeviceIDs = discoveredPeripherals.keys.compactMap {
             deviceID -> UUID? in
@@ -225,6 +315,7 @@ public final class BLECentral: NSObject
 
     private func isDiscoveryProtected(_ deviceID: UUID) -> Bool {
         connection.state(for: deviceID) != .disconnected ||
+            initialConnections.steps[deviceID] != nil ||
             disconnectingDevices.contains(deviceID) ||
             discoveredPeripherals[deviceID].map { $0.state != .disconnected } == true
     }
@@ -263,6 +354,7 @@ public final class BLECentral: NSObject
     public func connect(to deviceID: UUID)
     {
         guard recovery.steps[deviceID] == nil,
+              initialConnections.steps[deviceID] == nil,
               centralManager.state == .poweredOn,
               connection.state(for: deviceID) == .disconnected,
               !disconnectingDevices.contains(deviceID) else { return }
@@ -271,7 +363,10 @@ public final class BLECentral: NSObject
         // A caller may retain a discovered device ID beyond the cache lifetime.
         // Recover the radio object from CoreBluetooth for an explicit reconnect.
         guard let peripheral = discoveredPeripherals[deviceID] ??
-                centralManager.retrievePeripherals(withIdentifiers: [deviceID]).first else { return }
+                centralManager.retrievePeripherals(withIdentifiers: [deviceID]).first,
+              peripheral.state == .disconnected,
+              let step = initialConnections.begin(deviceID, now: recoveryClock) else { return }
+        scheduleInitialDeadline(deviceID, step: step)
         beginConnection(peripheral)
     }
 
@@ -289,6 +384,10 @@ public final class BLECentral: NSObject
     public func disconnect(from deviceID: UUID)
     {
         endPreparation(deviceID)
+        if initialConnections.steps[deviceID] != nil {
+            initialConnections.cancel(deviceID)
+            cancelInitialTimer(deviceID)
+        }
 #if DEBUG
         print("[BLECentral] Explicit disconnect requested:", deviceID)
 #endif
@@ -1038,6 +1137,9 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
             )
 
             cancelAllPreparations()
+            for timer in initialConnectionTimers.values { timer.cancel() }
+            initialConnectionTimers.removeAll()
+            initialConnections.cancelAll()
             cleanupAllConnections(error: error)
             discoveredPeripherals.removeAll()
             recentAdvertisements.removeAll()
@@ -1091,8 +1193,22 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
                                didConnect peripheral: CBPeripheral)
     {
         let deviceID = peripheral.identifier
-        guard discoveredPeripherals[deviceID] === peripheral,
-              connection.state(for: deviceID) == .connecting,
+        guard discoveredPeripherals[deviceID] === peripheral else { return }
+        if let step = initialConnections.steps[deviceID] {
+            guard peripheral.state == .connected else { return }
+            switch initialConnections.connected(deviceID, now: recoveryClock) {
+            case .accept:
+                cancelInitialTimer(deviceID)
+            case .timeout:
+                initialConnectionDeadline(deviceID, token: step.token)
+                return
+            case .cancelAgain:
+                centralManager.cancelPeripheralConnection(peripheral)
+                return
+            case nil: return
+            }
+        }
+        guard connection.state(for: deviceID) == .connecting,
               !disconnectingDevices.contains(deviceID) else { return }
 
         // 再接続時に未完了メッセージが残っているか確認
@@ -1167,6 +1283,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         guard discoveredPeripherals[deviceID] === peripheral,
               connection.state(for: deviceID) == .connecting ||
               connection.state(for: deviceID) == .disconnecting else { return }
+        if finishInitialConnection(peripheral, error: error, didDisconnect: false) { return }
         if let step = recovery.steps[deviceID],
            step.stage == .reconnect || step.stage == .cancelling {
             disconnectingDevices.remove(deviceID)
@@ -1212,6 +1329,7 @@ extension BLECentral: @preconcurrency CBCentralManagerDelegate
         guard discoveredPeripherals[deviceID] === peripheral,
               connection.state(for: deviceID) != .disconnected,
               peripheral.state == .disconnected else { return }
+        if finishInitialConnection(peripheral, error: error, didDisconnect: true) { return }
         let cancelled = recovery.steps[deviceID]?.stage == .cancelling ||
             recovery.steps[deviceID]?.stage == .reconnect
         let token = recovery.steps[deviceID]?.token
