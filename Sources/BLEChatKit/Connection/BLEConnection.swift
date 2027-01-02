@@ -33,8 +33,10 @@ public final class BLEConnection
     func updateState(for peripheral: CBPeripheral,
                      to state: BLEConnectionState)
     {
-        let deviceID = peripheral.identifier
+        updateState(for: peripheral.identifier, to: state)
+    }
 
+    func updateState(for deviceID: UUID, to state: BLEConnectionState) {
         // 前回と同じ状態なら通知しない
         if (states[deviceID] ?? .disconnected) == state {
             return

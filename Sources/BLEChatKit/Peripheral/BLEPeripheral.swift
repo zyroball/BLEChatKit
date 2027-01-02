@@ -1207,11 +1207,11 @@ guard debugAcknowledgmentEnabled else {
         cancelledServiceRegistrationPending =
             serviceRegistrationInProgress
 
-        // Advertising停止
-        peripheralManager.stopAdvertising()
+        // Advertising停止 (offline integration tests have no native radio)
+        peripheralManager?.stopAdvertising()
 
         // GATTサービス削除
-        if peripheralManager.state == .poweredOn {
+        if peripheralManager?.state == .poweredOn {
             peripheralManager.removeAllServices()
 
 #if DEBUG
